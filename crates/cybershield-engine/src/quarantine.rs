@@ -624,9 +624,15 @@ fn validate_safe_restore_target(target: &Path) -> Result<()> {
         );
     }
     // Check existing parent directories for symlink / junction traps
+    // (Allow built-in macOS root OS symlinks `/var` -> `private/var` and `/tmp` -> `private/tmp`)
     let mut cur = target.parent();
     while let Some(dir) = cur {
-        if dir.exists() && is_reparse_point(dir) {
+        #[cfg(target_os = "macos")]
+        let is_macos_builtin_symlink = matches!(dir.to_str(), Some("/var") | Some("/tmp"));
+        #[cfg(not(target_os = "macos"))]
+        let is_macos_builtin_symlink = false;
+
+        if !is_macos_builtin_symlink && dir.exists() && is_reparse_point(dir) {
             bail!(
                 "Restauration bloquée : un dossier parent est un lien symbolique / jonction ({})",
                 dir.display()
