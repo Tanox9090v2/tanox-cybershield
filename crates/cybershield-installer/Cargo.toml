@@ -1,0 +1,24 @@
+[package]
+name = "cybershield-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "TanoxCyberShield-Setup"
+path = "src/main.rs"
+
+[dependencies]
+cybershield-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres.workspace = true

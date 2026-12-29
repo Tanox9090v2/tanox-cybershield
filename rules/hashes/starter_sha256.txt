@@ -1,0 +1,17 @@
+# Tanox CyberShield - Starter SHA-256 Signature Database
+# Format: <sha256_hex>|<threat_name>|<severity>|<source>
+# Plain 64-char hex lines are also supported (e.g. MalwareBazaar CC0 export).
+# License: MIT / Public Test Vectors (no proprietary or private feeds)
+
+# Official EICAR Anti-Malware Test File (68 bytes, no newline)
+275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f|Test.EICAR.Standard|high|EICAR-Standard
+# EICAR with trailing LF (69 bytes)
+131f95c51cc819465fa1797f6ccacf9d494aaaff46fa3eac73ae63ffbdfd8267|Test.EICAR.Standard.LF|high|EICAR-Standard
+# EICAR with trailing CRLF (70 bytes)
+8b3f191819931d1f2cef7289239b5f77c00b079847b9c2636e56854d1e5eff71|Test.EICAR.Standard.CRLF|high|EICAR-Standard
+
+# Documented synthetic test hashes for automated unit/integration tests (SHA-256 of benign synthetic tokens)
+# SHA-256("TANOX-SYNTHETIC-TEST-SAMPLE-001")
+c022c5338a0c3ae02a89d7b11fbe2f308eaa1c443d451373cbc8579cfda78e29|Test.Synthetic.Sample001|medium|Tanox-TestVector
+# SHA-256("TANOX-SYNTHETIC-RANSOM-SIM-002")
+0e96fda172b2a1ced6f71d5c5de1d345b4af353359cb2426b715d79306691b3b|Test.Synthetic.Sample002|high|Tanox-TestVector

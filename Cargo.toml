@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cybershield-common",
+    "crates/cybershield-engine",
+    "crates/cybershield-service",
+    "crates/cybershield-ui",
+    "crates/cybershield-installer",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+cybershield-common = { path = "crates/cybershield-common" }
+cybershield-engine = { path = "crates/cybershield-engine" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+hex = "0.4"
+sha2 = "0.10"
+aes-gcm = "0.10"
+rand = "0.8"
+rayon = "1.10"
+walkdir = "2.5"
+goblin = "0.9"
+zip = { version = "2.2", default-features = false, features = ["deflate", "bzip2"] }
+flate2 = "1.0"
+tar = "0.4"
+notify = "7.0"
+sysinfo = "0.33"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+yara-x = "1.25"
+windows-service = "0.8"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+tray-icon = "0.19"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+winres = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

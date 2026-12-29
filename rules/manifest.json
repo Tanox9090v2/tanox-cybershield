@@ -1,0 +1,44 @@
+{
+  "version": "3.0.0-bundled.1",
+  "generated_at": "2025-05-01T00:00:00Z",
+  "license": "MIT",
+  "description": "Base de signatures hors ligne intégrée de Tanox CyberShield (YARA-X + SHA-256)",
+  "files": [
+    {
+      "path": "yara/eicar_standard.yar",
+      "kind": "yara",
+      "sha256": "f16d32abcb6944dea835021838d1eab0e80656e133fe9e1ad7778726fc8d6037",
+      "license": "MIT"
+    },
+    {
+      "path": "yara/suspicious_scripts.yar",
+      "kind": "yara",
+      "sha256": "af32a38ad20b53eded4bd3ffc503cda168dfa3584830578355f2c5ffb757e7ff",
+      "license": "MIT"
+    },
+    {
+      "path": "yara/pe_anomalies.yar",
+      "kind": "yara",
+      "sha256": "581fc89235506c8c935d0a41da7686f90a1180a112c5ec7e195546a60e6bc8db",
+      "license": "MIT"
+    },
+    {
+      "path": "yara/macro_office.yar",
+      "kind": "yara",
+      "sha256": "e72b29278364f42b02649a6ae9985cac5a3abf5c638f6d41ef36be868c8d2aac",
+      "license": "MIT"
+    },
+    {
+      "path": "yara/ransomware_indicators.yar",
+      "kind": "yara",
+      "sha256": "84b99c7b3c012f62cd0b4ee3a597298fbe9210582daee3aa2a1fa0e2321d046c",
+      "license": "MIT"
+    },
+    {
+      "path": "hashes/starter_sha256.txt",
+      "kind": "sha256_list",
+      "sha256": "5f38a1a2b9ec159b2c7a228b72557ead0708d34e18e3953b83426f00954c37ff",
+      "license": "MIT / Public Test Vectors"
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+985aa9748fdd086a72d8beaa76f95da0a5871788cf0f273cb0752cedff618527  TanoxCyberShield-Setup.exe
+196a1cf762aa107b298222375c56b7b194f700775c301fb3b5422b74fe665c1e  TanoxCyberShield-Portable.zip

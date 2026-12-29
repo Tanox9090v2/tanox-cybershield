@@ -1,0 +1,25 @@
+[package]
+name = "cybershield-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tanox-cybershield-svc"
+path = "src/main.rs"
+
+[dependencies]
+cybershield-common.workspace = true
+cybershield-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service.workspace = true
+windows-sys.workspace = true

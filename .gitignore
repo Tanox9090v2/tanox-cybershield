@@ -1,0 +1,38 @@
+# Rust build artifacts
+/target/
+**/target/
+Cargo.lock
+
+# Keep website source strictly out of the public software repository
+/site/
+
+# Release staging & temporary test outputs
+/dist/*.exe
+/dist/*.zip
+/dist/*.tar.gz
+/dist/*.msi
+/tests/test_report.json
+/tests/artifacts/
+/tests/tmp/
+*.log
+*.tmp
+*.bak
+
+# Local runtime data & secrets (NEVER commit)
+/data/
+/quarantine/
+*.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.cer
+secrets.json
+local_override.json
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
