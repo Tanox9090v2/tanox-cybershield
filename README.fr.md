@@ -4,7 +4,18 @@
 
 Antivirus **autonome, 100 % hors ligne et open source pour Windows 10/11, Linux et macOS**, écrit en Rust, avec **aide par IA facultative (désactivée par défaut)**.
 
-Les binaires précompilés pour **Windows 10/11 (x64)**, **Linux (x64)** et **macOS (Apple Silicon arm64 & Intel x64)** sont disponibles dans les [Releases GitHub](https://github.com/Tanox9090v2/tanox-cybershield/releases).
+Les binaires précompilés pour **Windows 10/11 (x64)**, **Linux (x64 & ARM64)** et **macOS (Apple Silicon arm64 & Intel x64)** sont disponibles dans les [Releases GitHub](https://github.com/Tanox9090v2/tanox-cybershield/releases).
+
+### Installation rapide (`curl` / PowerShell — vérification SHA-256 automatique)
+
+- **Linux (x64 & ARM64) & macOS (arm64 & x64) :**
+  ```bash
+  curl -fsSL https://github.com/Tanox9090v2/tanox-cybershield/releases/latest/download/install.sh | bash
+  ```
+- **Windows 10 / 11 (x64 — PowerShell) :**
+  ```powershell
+  irm https://github.com/Tanox9090v2/tanox-cybershield/releases/latest/download/install.ps1 | iex
+  ```
 
 Tanox CyberShield ne dépend d'aucun serveur tiers, d'aucun compte utilisateur, d'aucune télémétrie et d'aucune clé distante pour protéger votre ordinateur.
 

@@ -4,7 +4,18 @@
 
 **Tanox CyberShield** is a standalone, **100% offline, open-source antivirus for Windows 10/11, Linux, and macOS** written in Rust, with an **optional AI advisor (disabled by default)**.
 
-Pre-built binaries for **Windows 10/11 (x64)**, **Linux (x64)**, and **macOS (Apple Silicon arm64 & Intel x64)** are available in [GitHub Releases](https://github.com/Tanox9090v2/tanox-cybershield/releases).
+Pre-built binaries for **Windows 10/11 (x64)**, **Linux (x64 & ARM64)**, and **macOS (Apple Silicon arm64 & Intel x64)** are available in [GitHub Releases](https://github.com/Tanox9090v2/tanox-cybershield/releases).
+
+### Quick Install (`curl` / PowerShell — automatic SHA-256 verification)
+
+- **Linux (x64 & ARM64) & macOS (arm64 & x64):**
+  ```bash
+  curl -fsSL https://github.com/Tanox9090v2/tanox-cybershield/releases/latest/download/install.sh | bash
+  ```
+- **Windows 10 / 11 (x64 — PowerShell):**
+  ```powershell
+  irm https://github.com/Tanox9090v2/tanox-cybershield/releases/latest/download/install.ps1 | iex
+  ```
 
 It requires no third-party servers, no user account, no telemetry, and no cloud API keys to protect your PC. If every external website disappears, protection continues uninterrupted.
 
