@@ -287,6 +287,7 @@ Réponds UNIQUEMENT par un objet JSON valide sans texte autour avec exactement c
             let body = json!({
                 "model": config.model,
                 "stream": false,
+                "think": false,
                 "format": "json",
                 "messages": [
                     { "role": "system", "content": system_prompt },
