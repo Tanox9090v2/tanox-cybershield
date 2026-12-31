@@ -302,6 +302,13 @@ mod tests {
         assert_eq!(st_updated.hash_signatures_count, initial_hashes + 1);
         assert!(st_updated.can_rollback);
 
+        let invalid = updater.backup_dir().join("yara/corrupt.yar");
+        std::fs::write(&invalid, "invalid syntax").unwrap();
+        assert!(updater.rollback(&yara, &hash_db).is_err());
+        assert_eq!(yara.rule_count(), initial_rules + 1);
+        assert!(updater.active_dir().is_dir());
+        std::fs::remove_file(invalid).unwrap();
+
         // 3. Rollback restores exact previous rule & hash counts
         let st_rolled = updater.rollback(&yara, &hash_db).unwrap();
         assert_eq!(st_rolled.yara_rules_count, initial_rules);

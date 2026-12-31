@@ -356,6 +356,25 @@ fn run_install(args: &InstallerArgs) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn lock_ui_for_maintenance(target: &Path) -> Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    let ui = target.join("TanoxCyberShield.exe");
+    // Reserve write access before stopping the service. Allow renaming for rollback.
+    match fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .open(ui)
+    {
+        Ok(handle) => Ok(Some(handle)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            Err(err).context("Fermez CyberShield depuis la zone de notification, puis recommencez.")
+        }
+    }
+}
+
 fn run_uninstall(args: &InstallerArgs) -> Result<()> {
     let is_mock = args.mock_root.is_some();
     let target_dir = installation_directory(args)?;
@@ -426,6 +445,8 @@ fn run_uninstall(args: &InstallerArgs) -> Result<()> {
     }
 
     #[cfg(windows)]
+    let _ui_lock = lock_ui_for_maintenance(&target_dir)?;
+    #[cfg(windows)]
     {
         scm::uninstall().context("Suppression du service Windows")?;
         remove_registry_entries()?;
@@ -449,6 +470,8 @@ fn run_uninstall(args: &InstallerArgs) -> Result<()> {
                 })?;
             }
         }
+        #[cfg(windows)]
+        drop(_ui_lock);
         let rules = target_dir.join("rules");
         if rules.try_exists()? {
             fs::remove_dir_all(&rules)?;
@@ -457,7 +480,16 @@ fn run_uninstall(args: &InstallerArgs) -> Result<()> {
         if exe.try_exists()? {
             if fs::canonicalize(std::env::current_exe()?)? == fs::canonicalize(&exe)? {
                 // Both the original and the elevated instance may still map the executable.
-                schedule_delete_on_reboot(&exe)?;
+                // A reinstall before reboot must not lose its new uninstall.exe.
+                let retired = target_dir.join(format!(
+                    ".uninstall-{}-{}.exe",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_nanos()
+                ));
+                fs::rename(&exe, &retired)?;
+                schedule_delete_on_reboot(&retired)?;
                 schedule_delete_on_reboot(&target_dir)?;
                 if !args.quiet {
                     println!("Windows supprimera le désinstallateur au prochain redémarrage.");

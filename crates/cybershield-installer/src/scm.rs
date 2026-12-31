@@ -163,6 +163,7 @@ fn install_staged(target: &Path, stage: &Path, backup: &Path) -> Result<()> {
         Some(service) => service.query_status()?.current_state == ServiceState::Running,
         None => false,
     };
+    let ui_lock = lock_ui_for_maintenance(target)?;
     fs::create_dir(backup).context("Sauvegarde précédente à conserver, mise à jour interrompue")?;
     if let Some(service) = &existing {
         if let Err(err) = stop(service) {
@@ -197,6 +198,7 @@ fn install_staged(target: &Path, stage: &Path, backup: &Path) -> Result<()> {
         }
         start.context("Démarrage du service Tanox CyberShield")
     });
+    drop(ui_lock);
     if result.is_ok() {
         fs::remove_dir_all(backup).context("Nettoyage de la sauvegarde après installation")?;
     } else if fs::remove_dir(backup).is_ok() && running {
@@ -213,6 +215,28 @@ fn install_staged(target: &Path, stage: &Path, backup: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_refuses_locked_ui_before_service_changes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("cs-lock-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("TanoxCyberShield.exe");
+        assert!(lock_ui_for_maintenance(&dir).unwrap().is_none());
+        fs::write(&path, "original").unwrap();
+        let busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(lock_ui_for_maintenance(&dir).is_err());
+        drop(busy);
+        let lock = lock_ui_for_maintenance(&dir).unwrap();
+        fs::rename(&path, dir.join("previous")).unwrap();
+        drop(lock);
+        assert_eq!(fs::read(dir.join("previous")).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn native_service_uses_separate_path_and_arguments() {

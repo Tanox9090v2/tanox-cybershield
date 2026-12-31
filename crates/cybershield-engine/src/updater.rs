@@ -24,7 +24,13 @@ impl SignatureUpdater {
     pub fn new(data_dir: &Path, bundled_rules_dir: &Path) -> Result<Self> {
         let active_dir = data_dir.join("signatures").join("active");
         if !active_dir.exists() {
-            copy_dir_recursive(bundled_rules_dir, &active_dir)?;
+            // A crash between the two renames leaves the last working base in backup.
+            let previous = data_dir.join("signatures/backup");
+            if previous.is_dir() {
+                fs::rename(previous, &active_dir)?;
+            } else {
+                copy_dir_recursive(bundled_rules_dir, &active_dir)?;
+            }
         }
 
         let backup_exists = data_dir.join("signatures").join("backup").exists();
@@ -83,7 +89,7 @@ impl SignatureUpdater {
 
         let staging = self.staging_dir();
         if staging.exists() {
-            let _ = fs::remove_dir_all(&staging);
+            fs::remove_dir_all(&staging)?;
         }
         // Seed staging with current active rules so existing YARA/starter hashes are preserved
         copy_dir_recursive(&self.active_dir(), &staging)?;
@@ -181,7 +187,7 @@ impl SignatureUpdater {
         }
 
         if downloaded_any == 0 {
-            let _ = fs::remove_dir_all(&staging);
+            fs::remove_dir_all(&staging)?;
             let msg = if errors.is_empty() {
                 "Aucune source de mise à jour activée (fonctionnement hors ligne maintenu)."
                     .to_string()
@@ -197,7 +203,7 @@ impl SignatureUpdater {
             return Ok(self.status(yara, hash_db));
         }
 
-        self.apply_staged_update(&staging, yara, hash_db, Some(format!("feed-{}", Utc::now().format("%Y%m%d%H%M"))))
+        self.apply_locked(&staging, yara, hash_db, Some(format!("feed-{}", Utc::now().format("%Y%m%d%H%M"))))
     }
 
     /// Validates a staged rules directory (YARA-X compilation + hash syntax),
@@ -205,6 +211,17 @@ impl SignatureUpdater {
     /// and reloads live `YaraEngine` + `HashDatabase`.
     /// If validation fails, `active` is completely untouched and an error is returned!
     pub fn apply_staged_update(
+        &self,
+        staging_dir: &Path,
+        yara: &Arc<YaraEngine>,
+        hash_db: &Arc<HashDatabase>,
+        new_version: Option<String>,
+    ) -> Result<SignatureDbStatus> {
+        let _guard = self.update_lock.lock().map_err(|_| anyhow!("Update lock poisoned"))?;
+        self.apply_locked(staging_dir, yara, hash_db, new_version)
+    }
+
+    fn apply_locked(
         &self,
         staging_dir: &Path,
         yara: &Arc<YaraEngine>,
@@ -260,14 +277,14 @@ impl SignatureUpdater {
 
         // 5. Hot-reload engines atomically
         if let Err(e) = yara.reload_from_dir(&active.join("yara")) {
-            let _ = self.rollback(yara, hash_db);
+            self.rollback_locked(yara, hash_db).context("Rollback failed after reload failure")?;
             return Err(anyhow!(
                 "Erreur rechargement YARA-X après bascule (rollback effectué) : {}",
                 e
             ));
         }
         if let Err(e) = hash_db.reload_from_dir(&active.join("hashes")) {
-            let _ = self.rollback(yara, hash_db);
+            self.rollback_locked(yara, hash_db).context("Rollback failed after reload failure")?;
             return Err(anyhow!(
                 "Erreur rechargement SHA-256 après bascule (rollback effectué) : {}",
                 e
@@ -294,38 +311,51 @@ impl SignatureUpdater {
         yara: &Arc<YaraEngine>,
         hash_db: &Arc<HashDatabase>,
     ) -> Result<SignatureDbStatus> {
+        let _guard = self.update_lock.lock().map_err(|_| anyhow!("Update lock poisoned"))?;
+        self.rollback_locked(yara, hash_db)
+    }
+
+    fn rollback_locked(
+        &self,
+        yara: &Arc<YaraEngine>,
+        hash_db: &Arc<HashDatabase>,
+    ) -> Result<SignatureDbStatus> {
         let active = self.active_dir();
         let backup = self.backup_dir();
         let failed = self.data_dir.join("signatures").join("failed_rollback_tmp");
-        if failed.exists() {
-            let _ = fs::remove_dir_all(&failed);
-        }
-
-        if !backup.exists() {
-            if self.bundled_rules_dir.exists() {
-                if active.exists() {
-                    let _ = fs::remove_dir_all(&active);
-                }
-                copy_dir_recursive(&self.bundled_rules_dir, &active)?;
-            } else {
-                bail!("Aucune sauvegarde de signatures disponible pour le rollback");
-            }
+        let candidate = if backup.exists() {
+            backup
         } else {
-            if active.exists() {
-                fs::rename(&active, &failed)?;
+            let fallback = self.data_dir.join("signatures/bundled_tmp");
+            if fallback.exists() {
+                fs::remove_dir_all(&fallback)?;
             }
-            if let Err(e) = fs::rename(&backup, &active) {
-                if failed.exists() {
-                    let _ = fs::rename(&failed, &active);
-                }
-                return Err(e).context("Échec du rollback de la base de signatures");
+            copy_dir_recursive(&self.bundled_rules_dir, &fallback)?;
+            fallback
+        };
+        // Never discard the working database for an empty or corrupt backup.
+        if YaraEngine::validate_directory(&candidate.join("yara"))? == 0
+            || HashDatabase::load_from_dir(&candidate.join("hashes"))?.count() == 0
+        {
+            bail!("Invalid signature backup");
+        }
+        if failed.exists() {
+            fs::remove_dir_all(&failed)?;
+        }
+        if active.exists() {
+            fs::rename(&active, &failed)?;
+        }
+        if let Err(e) = fs::rename(&candidate, &active) {
+            if failed.exists() {
+                fs::rename(&failed, &active)?;
             }
-            let _ = fs::remove_dir_all(&failed);
+            return Err(e).context("Restoring signature backup");
         }
 
         yara.reload_from_dir(&active.join("yara"))?;
         hash_db.reload_from_dir(&active.join("hashes"))?;
 
+        let _ = fs::remove_dir_all(&failed);
         if let Ok(mut st) = self.status.lock() {
             st.version = read_manifest_version(&active)
                 .unwrap_or_else(|| "rollback-restored".to_string());
@@ -351,7 +381,8 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     if !src.exists() {
         return Ok(());
     }
-    for entry in walkdir::WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(src) {
+        let entry = entry?;
         let rel = entry.path().strip_prefix(src)?;
         if rel.as_os_str().is_empty() {
             continue;

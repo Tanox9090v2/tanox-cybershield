@@ -8,7 +8,6 @@ isolated --user-mode service instances, and --mock-root / --dry-run installer mo
 
 import ctypes
 from ctypes import wintypes
-import glob
 import hashlib
 import http.server
 import io
@@ -18,7 +17,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import zipfile
@@ -27,10 +25,10 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SVC_EXE = ROOT_DIR / "target" / "release" / "tanox-cybershield-svc.exe"
-SETUP_EXE = ROOT_DIR / "dist" / "TanoxCyberShield-Setup.exe"
+SETUP_EXE = ROOT_DIR / "target" / "release" / "TanoxCyberShield-Setup.exe"
 RULES_DIR = ROOT_DIR / "rules"
 TESTS_DIR = ROOT_DIR / "tests"
-TMP_ROOT = TESTS_DIR / "tmp"
+TMP_ROOT = TESTS_DIR / "tmp" / os.urandom(8).hex()
 REPORT_PATH = TESTS_DIR / "test_report.json"
 
 # Win32 Constants
@@ -140,7 +138,7 @@ class NamedPipeClient:
         while True:
             h = kernel32.CreateFileW(
                 self.pipe_name,
-                GENERIC_READ | GENERIC_WRITE,
+                GENERIC_READ | 0x0002,  # FILE_WRITE_DATA only
                 0,
                 None,
                 OPEN_EXISTING,
@@ -449,8 +447,7 @@ def run_all_tests() -> dict:
         "findings_and_bugs": [],
     }
 
-    safe_rmtree(TMP_ROOT)
-    TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    TMP_ROOT.mkdir(parents=True, exist_ok=False)
 
     # =========================================================================
     # TEST 1: cargo test --workspace
@@ -801,6 +798,8 @@ def run_all_tests() -> dict:
         }
         print(f"      -> {parsed['files_scanned']} scanned, {parsed['files_skipped']} skipped, {len(threats)} FP, pure_json={pure_json} in {parsed['elapsed_ms']}ms")
 
+    if not t3_res["total_files_scanned"]:
+        t3_res["status"] = "FAIL"
     if not t3_res["all_stdout_100pct_pure_json"]:
         t3_res["status"] = "FAIL"
         report["findings_and_bugs"].append({
@@ -951,7 +950,7 @@ def run_all_tests() -> dict:
         }
 
         # 4e. Wrong API key (401) + DPAPI encryption check in config.json
-        secret_key = "sk-tanox-secret-qa-key-9876543210"
+        secret_key = os.urandom(24).hex()
         mock_ai.mode = "401"
         mock_ai.received_headers.clear()
         cfg["ai"]["endpoint_url"] = mock_ai.url
@@ -976,6 +975,16 @@ def run_all_tests() -> dict:
             "mock_received_bearer_decrypted_in_mem": f"Bearer {secret_key}" in auth_hdrs,
             "clean_401_error": r_401.get("status") == "error" and "401" in r_401.get("message", ""),
             "error": r_401,
+        }
+
+        mock_ai.mode = "valid"
+        valid = svc4.client.request({
+            "cmd": "explain_threat_with_ai",
+            "args": {"threat": hostile_threat, "user_confirmed_remote": False},
+        })
+        t4_res["cases"]["mock_valid_response"] = {
+            "accepted": valid.get("status") == "ok",
+            "verdict_preserved": valid.get("data", {}).get("value", {}).get("engine_verdict_preserved") is True,
         }
 
         # 4f. Incoherent / non-JSON responses
@@ -1070,6 +1079,7 @@ def run_all_tests() -> dict:
         if not (
             t4_res["cases"]["ai_disabled"]["rejected_cleanly"]
             and t4_res["cases"]["payload_preview"]["username_masked"]
+            and all(t4_res["cases"]["mock_valid_response"].values())
             and real_ai_ok
             and t4_res["cases"]["real_local_ai_18080"]["engine_verdict_preserved"]
             and t4_res["cases"]["ai_down_19999"]["clean_error"]
@@ -1624,6 +1634,7 @@ def run_all_tests() -> dict:
         uninst_exe = install_dir / "uninstall.exe"
         uninst = subprocess.run(
             [str(uninst_exe), "--uninstall", "--mock-root", str(t9_root)],
+            env={**os.environ, "TEMP": str(TMP_ROOT), "TMP": str(TMP_ROOT)},
             capture_output=True, text=True, timeout=60
         )
         time.sleep(0.3)
@@ -1640,13 +1651,6 @@ def run_all_tests() -> dict:
             "zero_remnants": len(remnants_after_uninst) == 0,
         }
 
-        # Clean up any relocated temp uninstaller binary after uninstall.exe has exited
-        for reloc in glob.glob(os.path.join(tempfile.gettempdir(), "tanox_uninst_relocated_*.exe")):
-            try:
-                os.remove(reloc)
-            except Exception:
-                pass
-
         if uninst.returncode != 0 or len(remnants_after_uninst) > 0:
             t9_res["status"] = "FAIL"
             report["findings_and_bugs"].append({
@@ -1661,6 +1665,7 @@ def run_all_tests() -> dict:
             and inst1.returncode == 0
             and t9_res["steps"]["fresh_install_embedded_payload"]["all_expected_files_present"]
             and inst2.returncode == 0
+            and t9_res["steps"]["inplace_upgrade"]["all_files_still_present"]
         ):
             t9_res["status"] = "FAIL"
     except Exception as e:
@@ -1682,4 +1687,6 @@ def run_all_tests() -> dict:
 
 
 if __name__ == "__main__":
-    run_all_tests()
+    results = run_all_tests()
+    sys.exit(0 if results["cleanup_tmp_removed"] and len(results["tests"]) == 9
+             and all(t["status"] == "PASS" for t in results["tests"].values()) else 1)
