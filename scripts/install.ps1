@@ -51,7 +51,11 @@ try {
 
     Write-Host "[OK] Empreinte SHA-256 verifiee : $ActualHash" -ForegroundColor Green
     Write-Host "Lancement de l'installateur..." -ForegroundColor Cyan
-    Start-Process -FilePath $ExePath -Wait
+    $Setup = Start-Process -FilePath $ExePath -Verb RunAs -Wait -PassThru
+    if ($Setup.ExitCode -ne 0) {
+        throw "Echec de l'installation de Tanox CyberShield (code $($Setup.ExitCode))."
+    }
+    Write-Host "[OK] Installation terminee." -ForegroundColor Green
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }

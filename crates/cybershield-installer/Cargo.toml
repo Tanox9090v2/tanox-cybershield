@@ -19,6 +19,7 @@ anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+windows-service.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winres.workspace = true

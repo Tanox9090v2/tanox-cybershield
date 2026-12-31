@@ -27,7 +27,7 @@ fn main() {
         res.set("CompanyName", "Tanox CyberShield Contributors");
         res.set("LegalCopyright", "MIT License - Tanox CyberShield");
         // Keep asInvoker in manifest so --mock-root and --dry-run work without UAC;
-        // real installation elevates programmatically via ShellExecuteW("runas").
+        // real installation elevates programmatically via ShellExecuteExW("runas").
         res.set_manifest(
             r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">

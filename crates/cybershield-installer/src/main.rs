@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(all(windows, test))]
 const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\Tanox CyberShield";
 const UNINSTALL_REG_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TanoxCyberShield";
@@ -31,7 +32,9 @@ struct MockServiceEntry {
     description: String,
 }
 
+#[derive(Default)]
 struct InstallerArgs {
+    elevated_child: bool,
     uninstall: bool,
     dry_run: bool,
     mock_root: Option<PathBuf>,
@@ -40,32 +43,91 @@ struct InstallerArgs {
     quiet: bool,
 }
 
-fn main() -> Result<()> {
-    let args = parse_args();
+#[cfg(windows)]
+mod scm;
 
-    if args.uninstall {
+fn main() -> Result<()> {
+    let mut args = parse_args(std::env::args().skip(1))?;
+    if std::env::current_exe()?
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("uninstall.exe"))
+    {
+        args.uninstall = true;
+    }
+    if args.mock_root.is_none() && !args.dry_run {
+        #[cfg(not(windows))]
+        bail!("L'installation native requiert Windows.");
+        #[cfg(windows)]
+        {
+            if !args.uninstall && !cfg!(has_embedded_payload) {
+                bail!("Utilisez l'installateur autonome avec les fichiers intégrés.");
+            }
+            if !is_process_elevated()? {
+                if args.elevated_child {
+                    bail!("Windows n'a pas accordé les droits administrateur demandés.");
+                }
+                return relaunch_elevated(&args);
+            }
+        }
+    }
+
+    let result = if args.uninstall {
         run_uninstall(&args)
     } else {
         run_install(&args)
+    };
+    #[cfg(windows)]
+    if !args.quiet && args.mock_root.is_none() && !args.dry_run {
+        if let Err(ref err) = result {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+            let text: Vec<u16> = format!("{err:#}\0").encode_utf16().collect();
+            let title: Vec<u16> = "Tanox CyberShield\0".encode_utf16().collect();
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
     }
+    result
 }
 
-fn parse_args() -> InstallerArgs {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    let get_val = |flag: &str| -> Option<PathBuf> {
-        raw.iter()
-            .position(|a| a == flag)
-            .and_then(|i| raw.get(i + 1))
-            .map(PathBuf::from)
-    };
-    InstallerArgs {
-        uninstall: raw.iter().any(|a| a == "--uninstall" || a == "/uninstall"),
-        dry_run: raw.iter().any(|a| a == "--dry-run"),
-        mock_root: get_val("--mock-root"),
-        source_dir: get_val("--source-dir"),
-        install_dir: get_val("--install-dir"),
-        quiet: raw.iter().any(|a| a == "--quiet" || a == "/S"),
+fn parse_args(mut raw: impl Iterator<Item = String>) -> Result<InstallerArgs> {
+    let mut args = InstallerArgs::default();
+    while let Some(flag) = raw.next() {
+        match flag.as_str() {
+            "--uninstall" | "/uninstall" => args.uninstall = true,
+            "--quiet" | "/S" => args.quiet = true,
+            "--dry-run" => args.dry_run = true,
+            "--elevated-child" => args.elevated_child = true,
+            "--mock-root" | "--source-dir" | "--install-dir" => {
+                let value = raw
+                    .next()
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .with_context(|| format!("Chemin manquant pour {flag}"))?;
+                let dest = match flag.as_str() {
+                    "--mock-root" => &mut args.mock_root,
+                    "--source-dir" => &mut args.source_dir,
+                    _ => &mut args.install_dir,
+                };
+                if dest.replace(value.into()).is_some() {
+                    bail!("Option répétée : {flag}");
+                }
+            }
+            _ => bail!("Option inconnue : {flag}"),
+        }
     }
+    // A LocalSystem service must never run from a user-controlled folder or payload.
+    if args.mock_root.is_none()
+        && !args.dry_run
+        && (args.source_dir.is_some() || args.install_dir.is_some())
+    {
+        bail!("--source-dir et --install-dir sont réservés aux simulations.");
+    }
+    Ok(args)
 }
 
 fn system32_bin(name: &str) -> PathBuf {
@@ -79,32 +141,69 @@ fn validate_install_dir(dir: &Path) -> Result<()> {
         bail!("Chemin d'installation invalide (doit être absolu) : {}", s);
     }
     if s.contains("..")
-        || s.chars()
-            .any(|c| matches!(c, '"' | '&' | '|' | '<' | '>' | '%' | '\r' | '\n' | ';' | '`'))
+        || s.chars().any(|c| {
+            matches!(
+                c,
+                '"' | '&' | '|' | '<' | '>' | '%' | '\r' | '\n' | ';' | '`'
+            )
+        })
     {
         bail!("Caractères interdits dans le chemin d'installation : {}", s);
     }
     Ok(())
 }
 
-fn run_install(args: &InstallerArgs) -> Result<()> {
-    let is_mock = args.mock_root.is_some();
-    let target_dir = if let Some(ref root) = args.mock_root {
-        root.join("Program Files").join("Tanox CyberShield")
-    } else {
-        args.install_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL_DIR))
-    };
-    validate_install_dir(&target_dir)?;
+#[cfg(windows)]
+fn windows_folder(id: u32) -> Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::Win32::UI::Shell::SHGetFolderPathW;
+    let mut buffer = [0u16; 260];
+    let hr = unsafe { SHGetFolderPathW(null_mut(), id as i32, null_mut(), 0, buffer.as_mut_ptr()) };
+    if hr != 0 || buffer[0] == 0 {
+        bail!("Dossier Windows {id} inaccessible ({hr:#x}).");
+    }
+    let n = buffer
+        .iter()
+        .position(|v| *v == 0)
+        .context("Chemin système tronqué")?;
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..n])))
+}
 
-    if !is_mock && !args.dry_run {
+fn installation_directory(args: &InstallerArgs) -> Result<PathBuf> {
+    let dir = if let Some(root) = &args.mock_root {
+        root.join("Program Files").join("Tanox CyberShield")
+    } else if let Some(dir) = &args.install_dir {
+        dir.clone()
+    } else {
         #[cfg(windows)]
-        if !is_process_elevated() {
-            relaunch_elevated()?;
-            return Ok(());
+        let base = windows_folder(windows_sys::Win32::UI::Shell::CSIDL_PROGRAM_FILES)?;
+        #[cfg(not(windows))]
+        let base = PathBuf::from("/opt");
+        base.join("Tanox CyberShield")
+    };
+    validate_install_dir(&dir)?;
+    #[cfg(windows)]
+    if args.mock_root.is_none() && !args.dry_run && dir.try_exists()? {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if fs::symlink_metadata(&dir)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!("Le dossier de CyberShield est un lien ou une jonction.");
         }
     }
+    Ok(dir)
+}
+
+fn start_menu_dir() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let programs = windows_folder(windows_sys::Win32::UI::Shell::CSIDL_COMMON_PROGRAMS)?;
+    #[cfg(not(windows))]
+    let programs = PathBuf::from("/opt");
+    Ok(programs.join("Tanox CyberShield"))
+}
+
+fn run_install(args: &InstallerArgs) -> Result<()> {
+    let is_mock = args.mock_root.is_some();
+    let target_dir = installation_directory(args)?;
 
     if !args.quiet {
         println!(
@@ -124,23 +223,26 @@ fn run_install(args: &InstallerArgs) -> Result<()> {
 
     if args.dry_run {
         println!("[DRY-RUN] Déploiement dans {}", target_dir.display());
-        println!("[DRY-RUN] Enregistrement du service Windows {}", SERVICE_NAME);
+        println!(
+            "[DRY-RUN] Enregistrement du service Windows {}",
+            SERVICE_NAME
+        );
         println!("[DRY-RUN] Création raccourci Menu Démarrer + menu contextuel Explorateur + Désinstallation");
         return Ok(());
     }
 
-    fs::create_dir_all(&target_dir)
-        .with_context(|| format!("Création du dossier {}", target_dir.display()))?;
+    #[cfg(windows)]
+    if !is_mock {
+        scm::install(&target_dir).context("Installation du service Windows")?;
+    }
+    if is_mock {
+        fs::create_dir_all(&target_dir)
+            .with_context(|| format!("Création du dossier {}", target_dir.display()))?;
 
-    // Deploy payload from --source-dir, adjacent payload.zip, or sibling executables/rules
-    deploy_payload(args.source_dir.as_deref(), &target_dir)?;
+        // Deploy payload from --source-dir, adjacent payload.zip, or sibling executables/rules
+        deploy_payload(args.source_dir.as_deref(), &target_dir)?;
 
-    // Copy current installer binary as `uninstall.exe` inside install dir
-    if let Ok(self_exe) = std::env::current_exe() {
-        let uninstall_exe = target_dir.join("uninstall.exe");
-        if self_exe != uninstall_exe {
-            let _ = fs::copy(&self_exe, &uninstall_exe);
-        }
+        fs::copy(std::env::current_exe()?, target_dir.join("uninstall.exe"))?;
     }
 
     let svc_exe = target_dir.join("tanox-cybershield-svc.exe");
@@ -164,7 +266,10 @@ fn run_install(args: &InstallerArgs) -> Result<()> {
             "working_dir": target_dir.to_string_lossy(),
             "icon": ui_exe.to_string_lossy(),
         });
-        fs::write(&shortcut_file, serde_json::to_string_pretty(&shortcut_meta)?)?;
+        fs::write(
+            &shortcut_file,
+            serde_json::to_string_pretty(&shortcut_meta)?,
+        )?;
 
         let mut mock_state = MockSystemState::default();
         mock_state.services.insert(
@@ -174,7 +279,9 @@ fn run_install(args: &InstallerArgs) -> Result<()> {
                 display_name: SERVICE_DISPLAY_NAME.to_string(),
                 binary_path: format!("\"{}\"", svc_exe.display()),
                 start_type: "auto".to_string(),
-                description: "Service de protection temps réel et d'analyse hors ligne Tanox CyberShield".to_string(),
+                description:
+                    "Service de protection temps réel et d'analyse hors ligne Tanox CyberShield"
+                        .to_string(),
             },
         );
 
@@ -198,7 +305,10 @@ fn run_install(args: &InstallerArgs) -> Result<()> {
         let mut uninst_reg = BTreeMap::new();
         uninst_reg.insert("DisplayName".to_string(), APP_NAME.to_string());
         uninst_reg.insert("DisplayVersion".to_string(), APP_VERSION.to_string());
-        uninst_reg.insert("Publisher".to_string(), "Tanox CyberShield Contributors".to_string());
+        uninst_reg.insert(
+            "Publisher".to_string(),
+            "Tanox CyberShield Contributors".to_string(),
+        );
         uninst_reg.insert(
             "InstallLocation".to_string(),
             target_dir.to_string_lossy().into_owned(),
@@ -207,7 +317,10 @@ fn run_install(args: &InstallerArgs) -> Result<()> {
             "UninstallString".to_string(),
             format!("\"{}\" --uninstall", uninst_exe.display()),
         );
-        uninst_reg.insert("DisplayIcon".to_string(), ui_exe.to_string_lossy().into_owned());
+        uninst_reg.insert(
+            "DisplayIcon".to_string(),
+            ui_exe.to_string_lossy().into_owned(),
+        );
         mock_state
             .registry_keys
             .insert(format!("HKLM\\{}", UNINSTALL_REG_SUBKEY), uninst_reg);
@@ -230,49 +343,22 @@ fn run_install(args: &InstallerArgs) -> Result<()> {
     }
 
     // Real Windows installation
-    register_windows_service(&svc_exe)?;
     register_explorer_context_menu(&ui_exe)?;
     register_uninstall_entry(&target_dir, &ui_exe, &uninst_exe)?;
     create_start_menu_shortcut(&ui_exe, &target_dir)?;
 
     if !args.quiet {
-        println!("Installation de {} v{} terminée avec succès.", APP_NAME, APP_VERSION);
+        println!(
+            "Installation de {} v{} terminée avec succès.",
+            APP_NAME, APP_VERSION
+        );
     }
     Ok(())
 }
 
 fn run_uninstall(args: &InstallerArgs) -> Result<()> {
     let is_mock = args.mock_root.is_some();
-    let target_dir = if let Some(ref root) = args.mock_root {
-        root.join("Program Files").join("Tanox CyberShield")
-    } else {
-        args.install_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_INSTALL_DIR))
-    };
-    validate_install_dir(&target_dir)?;
-
-    if !is_mock && !args.dry_run {
-        #[cfg(windows)]
-        if !is_process_elevated() {
-            relaunch_elevated()?;
-            return Ok(());
-        }
-        // Guard against arbitrary directory deletion via --uninstall --install-dir
-        let looks_like_tanox = target_dir.join("tanox-cybershield-svc.exe").exists()
-            || target_dir.join("TanoxCyberShield.exe").exists()
-            || target_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("Tanox CyberShield"))
-                .unwrap_or(false);
-        if target_dir.exists() && !looks_like_tanox {
-            bail!(
-                "Sécurité : refus de supprimer {} (ne correspond pas à une installation Tanox CyberShield).",
-                target_dir.display()
-            );
-        }
-    }
+    let target_dir = installation_directory(args)?;
 
     if !args.quiet {
         println!(
@@ -290,7 +376,10 @@ fn run_uninstall(args: &InstallerArgs) -> Result<()> {
 
     if args.dry_run {
         println!("[DRY-RUN] Arrêt et suppression du service {}", SERVICE_NAME);
-        println!("[DRY-RUN] Suppression tâches planifiées, clés registre, raccourcis et {}", target_dir.display());
+        println!(
+            "[DRY-RUN] Suppression clés registre, raccourcis et {}",
+            target_dir.display()
+        );
         return Ok(());
     }
 
@@ -317,106 +406,126 @@ fn run_uninstall(args: &InstallerArgs) -> Result<()> {
                 let canon_self = fs::canonicalize(&self_exe).unwrap_or(self_exe.clone());
                 let canon_target = fs::canonicalize(&target_dir).unwrap_or(target_dir.clone());
                 if canon_self.starts_with(&canon_target) {
-                    let relocated = std::env::temp_dir().join(format!(
-                        "tanox_uninst_relocated_{}.exe",
-                        std::process::id()
-                    ));
+                    let relocated = std::env::temp_dir()
+                        .join(format!("tanox_uninst_relocated_{}.exe", std::process::id()));
                     if fs::rename(&self_exe, &relocated).is_ok() {
-                        schedule_delete_on_reboot(&relocated);
+                        // Simulations must never touch Windows' pending rename registry.
+                        eprintln!("Copie temporaire de simulation : {}", relocated.display());
                     }
                 }
             }
             fs::remove_dir_all(&target_dir)?;
         }
         if !args.quiet {
-            println!("Désinstallation simulée complète : 0 reste Tanox dans {}.", mock_root.display());
+            println!(
+                "Désinstallation simulée complète : 0 reste Tanox dans {}.",
+                mock_root.display()
+            );
         }
         return Ok(());
     }
 
-    // Real Windows uninstall — 0 remnants (strictly using absolute System32 binaries, never cmd.exe /C!)
-    let sc = system32_bin("sc.exe");
-    let reg = system32_bin("reg.exe");
-    let schtasks = system32_bin("schtasks.exe");
-
-    let _ = Command::new(&sc).args(["stop", SERVICE_NAME]).output();
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let _ = Command::new(&sc).args(["delete", SERVICE_NAME]).output();
-
-    // Remove any potential scheduled tasks
-    let _ = Command::new(&schtasks)
-        .args(["/Delete", "/TN", "TanoxCyberShieldScan", "/F"])
-        .output();
-
-    // Remove Explorer context menu & Add/Remove Programs registry keys
-    let _ = Command::new(&reg)
-        .args(["delete", &format!("HKCR\\{}", CTX_FILE_SUBKEY), "/f"])
-        .output();
-    let _ = Command::new(&reg)
-        .args(["delete", &format!("HKCR\\{}", CTX_DIR_SUBKEY), "/f"])
-        .output();
-    let _ = Command::new(&reg)
-        .args(["delete", &format!("HKLM\\{}", UNINSTALL_REG_SUBKEY), "/f"])
-        .output();
-
-    // Remove Start Menu shortcuts
-    if let Ok(pd) = std::env::var("ProgramData") {
-        let sm = PathBuf::from(pd)
-            .join("Microsoft")
-            .join("Windows")
-            .join("Start Menu")
-            .join("Programs")
-            .join("Tanox CyberShield");
-        if sm.exists() {
-            let _ = fs::remove_dir_all(&sm);
-        }
+    #[cfg(windows)]
+    {
+        scm::uninstall().context("Suppression du service Windows")?;
+        remove_registry_entries()?;
+    }
+    let sm = start_menu_dir()?;
+    let shortcut = sm.join("Tanox CyberShield.lnk");
+    if shortcut.try_exists()? {
+        fs::remove_file(shortcut)?;
+    }
+    if sm.try_exists()? && fs::read_dir(&sm)?.next().is_none() {
+        fs::remove_dir(sm)?;
     }
 
-    // Remove installation folder safely without any cmd.exe shell invocation
-    if target_dir.exists() {
-        if let Ok(self_exe) = std::env::current_exe() {
-            let canon_self = fs::canonicalize(&self_exe).unwrap_or(self_exe.clone());
-            let canon_target = fs::canonicalize(&target_dir).unwrap_or(target_dir.clone());
-            if canon_self.starts_with(&canon_target) {
-                let relocated = std::env::temp_dir().join(format!(
-                    "tanox_uninst_relocated_{}.exe",
-                    std::process::id()
-                ));
-                if fs::rename(&self_exe, &relocated).is_ok() {
-                    schedule_delete_on_reboot(&relocated);
-                } else {
-                    schedule_delete_on_reboot(&self_exe);
-                    schedule_delete_on_reboot(&target_dir);
-                }
+    // Keep unrelated files, failed rollback backups and user data intact.
+    if target_dir.try_exists()? {
+        for name in ["TanoxCyberShield.exe", "tanox-cybershield-svc.exe"] {
+            let path = target_dir.join(name);
+            if path.try_exists()? {
+                fs::remove_file(&path).with_context(|| {
+                    format!("Fermez CyberShield pour supprimer {}", path.display())
+                })?;
             }
         }
-        let _ = fs::remove_dir_all(&target_dir);
+        let rules = target_dir.join("rules");
+        if rules.try_exists()? {
+            fs::remove_dir_all(&rules)?;
+        }
+        let exe = target_dir.join("uninstall.exe");
+        if exe.try_exists()? {
+            if fs::canonicalize(std::env::current_exe()?)? == fs::canonicalize(&exe)? {
+                // Both the original and the elevated instance may still map the executable.
+                schedule_delete_on_reboot(&exe)?;
+                schedule_delete_on_reboot(&target_dir)?;
+                if !args.quiet {
+                    println!("Windows supprimera le désinstallateur au prochain redémarrage.");
+                }
+            } else {
+                fs::remove_file(exe)?;
+            }
+        }
+        if fs::read_dir(&target_dir)?.next().is_none() {
+            fs::remove_dir(&target_dir)?;
+        }
     }
-
     if !args.quiet {
-        println!("Désinstallation complète de {} terminée (0 reste).", APP_NAME);
+        println!("Désinstallation de {} terminée.", APP_NAME);
     }
     Ok(())
 }
 
-fn schedule_delete_on_reboot(path: &Path) {
+#[cfg(windows)]
+fn remove_registry_entries() -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS},
+        System::Registry::{RegDeleteTreeW, HKEY_LOCAL_MACHINE},
+    };
+    for key in [
+        format!(r"SOFTWARE\Classes\{CTX_FILE_SUBKEY}"),
+        format!(r"SOFTWARE\Classes\{CTX_DIR_SUBKEY}"),
+        UNINSTALL_REG_SUBKEY.to_owned(),
+    ] {
+        let wide: Vec<u16> = key.encode_utf16().chain([0]).collect();
+        let status = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, wide.as_ptr()) };
+        if !matches!(
+            status,
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND
+        ) {
+            return Err(std::io::Error::from_raw_os_error(status as i32))
+                .with_context(|| format!("Suppression de {key}"));
+        }
+    }
+    Ok(())
+}
+
+fn schedule_delete_on_reboot(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
-            let _ = MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+            if MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) == 0 {
+                return Err(std::io::Error::last_os_error()).context("Suppression différée");
+            }
         }
     }
     #[cfg(not(windows))]
     {
         let _ = path;
     }
+    Ok(())
 }
 
 #[cfg(has_embedded_payload)]
-const EMBEDDED_PAYLOAD_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_payload.zip"));
+const EMBEDDED_PAYLOAD_ZIP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_payload.zip"));
 
 fn deploy_payload(source_override: Option<&Path>, target_dir: &Path) -> Result<()> {
     // 1. Explicit CLI --source-dir override
@@ -478,8 +587,8 @@ fn copy_payload_from_dir(src_dir: &Path, target_dir: &Path) -> Result<()> {
 }
 
 fn extract_safe_zip_file(zip_path: &Path, target_dir: &Path) -> Result<()> {
-    let file = fs::File::open(zip_path)
-        .with_context(|| format!("Ouverture de {}", zip_path.display()))?;
+    let file =
+        fs::File::open(zip_path).with_context(|| format!("Ouverture de {}", zip_path.display()))?;
     extract_safe_zip_reader(file, target_dir)
 }
 
@@ -492,7 +601,10 @@ fn extract_safe_zip_reader<R: Read + std::io::Seek>(reader: R, target_dir: &Path
         let mut entry = archive.by_index(i)?;
         let name = entry.name().replace('\\', "/");
         if name.starts_with('/') || name.contains("..") || name.contains(':') {
-            bail!("Archive payload.zip rejetée : chemin non sécurisé '{}'", name);
+            bail!(
+                "Archive payload.zip rejetée : chemin non sécurisé '{}'",
+                name
+            );
         }
         let dest = target_dir.join(&name);
         if entry.is_dir() {
@@ -559,30 +671,19 @@ fn collect_hashes(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -
     Ok(())
 }
 
-fn register_windows_service(svc_exe: &Path) -> Result<()> {
-    let sc = system32_bin("sc.exe");
-    let _ = Command::new(&sc).args(["stop", SERVICE_NAME]).output();
-    let _ = Command::new(&sc).args(["delete", SERVICE_NAME]).output();
-    let bin_arg = format!("binPath= \"{}\"", svc_exe.display());
-    let disp_arg = format!("DisplayName= \"{}\"", SERVICE_DISPLAY_NAME);
-    let out = Command::new(&sc)
-        .args(["create", SERVICE_NAME, &bin_arg, "start=", "auto", &disp_arg])
+fn checked_command(cmd: &mut Command) -> Result<()> {
+    let output = cmd
         .output()
-        .context("Exécution de sc.exe create")?;
-    if !out.status.success() {
+        .with_context(|| format!("Exécution de {:?}", cmd.get_program()))?;
+    if !output.status.success() {
         bail!(
-            "sc.exe create échoué : {}",
-            String::from_utf8_lossy(&out.stderr)
+            "{:?} ({}) : {} {}",
+            cmd.get_program(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
-    let _ = Command::new(&sc)
-        .args([
-            "description",
-            SERVICE_NAME,
-            "Service de protection temps réel et d'analyse hors ligne Tanox CyberShield",
-        ])
-        .output();
-    let _ = Command::new(&sc).args(["start", SERVICE_NAME]).output();
     Ok(())
 }
 
@@ -592,36 +693,32 @@ fn register_explorer_context_menu(ui_exe: &Path) -> Result<()> {
     let cmd_val = format!("\"{}\" --scan \"%1\"", ui_str);
 
     for base in [
-        format!("HKCR\\{}", CTX_FILE_SUBKEY),
-        format!("HKCR\\{}", CTX_DIR_SUBKEY),
+        format!("HKLM\\SOFTWARE\\Classes\\{}", CTX_FILE_SUBKEY),
+        format!("HKLM\\SOFTWARE\\Classes\\{}", CTX_DIR_SUBKEY),
     ] {
-        let _ = Command::new(&reg)
-            .args([
-                "add",
-                &base,
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                "Analyser avec Tanox CyberShield",
-                "/f",
-            ])
-            .output();
-        let _ = Command::new(&reg)
-            .args(["add", &base, "/v", "Icon", "/t", "REG_SZ", "/d", &ui_str, "/f"])
-            .output();
-        let _ = Command::new(&reg)
-            .args([
-                "add",
-                &format!("{}\\command", base),
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &cmd_val,
-                "/f",
-            ])
-            .output();
+        checked_command(Command::new(&reg).args([
+            "add",
+            &base,
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "Analyser avec Tanox CyberShield",
+            "/f",
+        ]))?;
+        checked_command(Command::new(&reg).args([
+            "add", &base, "/v", "Icon", "/t", "REG_SZ", "/d", &ui_str, "/f",
+        ]))?;
+        checked_command(Command::new(&reg).args([
+            "add",
+            &format!("{}\\command", base),
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &cmd_val,
+            "/f",
+        ]))?;
     }
     Ok(())
 }
@@ -641,42 +738,39 @@ fn register_uninstall_entry(target_dir: &Path, ui_exe: &Path, uninst_exe: &Path)
         ),
     ];
     for (name, val) in pairs {
-        let _ = Command::new(&reg)
-            .args(["add", &key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"])
-            .output();
+        checked_command(
+            Command::new(&reg).args(["add", &key, "/v", name, "/t", "REG_SZ", "/d", &val, "/f"]),
+        )?;
     }
     Ok(())
 }
 
 fn create_start_menu_shortcut(ui_exe: &Path, target_dir: &Path) -> Result<()> {
-    let Ok(pd) = std::env::var("ProgramData") else {
-        return Ok(());
-    };
-    let sm_dir = PathBuf::from(pd)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Tanox CyberShield");
+    let sm_dir = start_menu_dir()?;
     fs::create_dir_all(&sm_dir)?;
     let lnk = sm_dir.join("Tanox CyberShield.lnk");
     let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.IconLocation = '{}'; $s.Save()",
+        "$ErrorActionPreference = 'Stop'; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.IconLocation = '{}'; $s.Save()",
         esc(&lnk),
         esc(ui_exe),
         esc(target_dir),
         esc(ui_exe)
     );
     let ps = system32_bin(r"WindowsPowerShell\v1.0\powershell.exe");
-    let _ = Command::new(ps)
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .output();
+    checked_command(Command::new(ps).args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        &script,
+    ]))?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn is_process_elevated() -> bool {
+fn is_process_elevated() -> Result<bool> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
@@ -687,7 +781,7 @@ fn is_process_elevated() -> bool {
     let mut token: HANDLE = std::ptr::null_mut();
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
     if ok == 0 || token.is_null() {
-        return false;
+        return Err(std::io::Error::last_os_error()).context("Ouverture du jeton Windows");
     }
     let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut ret = 0u32;
@@ -700,47 +794,119 @@ fn is_process_elevated() -> bool {
             &mut ret,
         )
     };
+    let error = (res == 0).then(std::io::Error::last_os_error);
     unsafe {
         CloseHandle(token);
     }
-    res != 0 && elev.TokenIsElevated != 0
+    if let Some(err) = error {
+        return Err(err).context("Vérification des droits administrateur");
+    }
+    Ok(elev.TokenIsElevated != 0)
 }
 
 #[cfg(windows)]
-fn relaunch_elevated() -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+fn elevated_parameters(args: &InstallerArgs) -> String {
+    let mut parameters = String::from("--elevated-child");
+    if args.uninstall {
+        parameters.push_str(" --uninstall");
+    }
+    if args.quiet {
+        parameters.push_str(" --quiet");
+    }
+    parameters
+}
 
-    let exe = std::env::current_exe()?;
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .map(|a| {
-            if a.contains(' ') || a.contains('"') {
-                format!("\"{}\"", a.replace('"', "\\\""))
-            } else {
-                a
-            }
-        })
-        .collect();
-    let joined = args.join(" ");
-
-    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
-    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let params: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
-
-    let h = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
+#[cfg(windows)]
+fn relaunch_elevated(args: &InstallerArgs) -> Result<()> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     };
-    if (h as isize) <= 32 {
-        bail!("Élévation UAC refusée ou annulée par l'utilisateur.");
+    use windows_sys::Win32::{
+        Foundation::{ERROR_CANCELLED, WAIT_OBJECT_0},
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
+        UI::{
+            Shell::{
+                ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+            },
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+
+    let file: Vec<u16> = std::env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let params: Vec<u16> = elevated_parameters(args)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of_val(&info) as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            bail!("Demande de droits administrateur annulée.");
+        }
+        return Err(err).context("Demande de droits administrateur");
+    }
+    if info.hProcess.is_null() {
+        bail!("Processus administrateur introuvable.");
+    }
+    let child = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+    let mut code = 0;
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
+        || unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("Attente du processus administrateur");
+    }
+    if code != 0 {
+        bail!("L'opération avec droits administrateur a échoué (code {code}).");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(flags: &[&str]) -> Result<InstallerArgs> {
+        parse_args(flags.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn missing_simulation_path_cannot_trigger_real_install() {
+        assert!(parse(&["--mock-root"]).is_err());
+        assert!(parse(&["--mock-root", "--uninstall"]).is_err());
+        assert!(parse(&["--mockroot", "dir"]).is_err());
+    }
+
+    #[test]
+    fn real_service_never_uses_untrusted_overrides() {
+        for flag in ["--install-dir", "--source-dir"] {
+            assert!(parse(&[flag, "dir"]).is_err());
+            assert!(parse(&["--mock-root", "mock", flag, "dir"]).is_ok());
+            assert!(parse(&["--dry-run", flag, "dir"]).is_ok());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uac_relaunch_passes_only_canonical_flags() {
+        let args = parse(&["/uninstall", "/S"]).unwrap();
+        let flags = elevated_parameters(&args);
+        assert_eq!(flags, "--elevated-child --uninstall --quiet");
+        let child = parse_args(flags.split_whitespace().map(str::to_owned)).unwrap();
+        assert!(child.elevated_child && child.uninstall && child.quiet);
+        assert_eq!(
+            elevated_parameters(&parse(&[]).unwrap()),
+            "--elevated-child"
+        );
+    }
 }
