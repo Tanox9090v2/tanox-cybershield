@@ -90,16 +90,11 @@ It requires no third-party servers, no user account, no telemetry, and no cloud 
 
 ```powershell
 # Run unit tests
-cargo test --workspace
-
-# Build release binaries
-cargo build --release --workspace
+cargo test --locked --workspace
+.\scripts\build-windows.ps1
 ```
 
-Compiled binaries are placed in `target\release\`:
-- `tanox-cybershield-svc.exe` (Windows Service)
-- `TanoxCyberShield.exe` (Native Desktop UI)
-- `TanoxCyberShield-Setup.exe` (Installer & Uninstaller)
+The script writes a self-contained setup with bundled rules, a portable archive and checksums to `dist/QA-Windows-x64/`. Python 3 and MSVC build tools are required.
 
 ---
 

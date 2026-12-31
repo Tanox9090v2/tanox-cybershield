@@ -90,16 +90,11 @@ Tanox CyberShield ne dépend d'aucun serveur tiers, d'aucun compte utilisateur, 
 
 ```powershell
 # Lancer les tests unitaires
-cargo test --workspace
-
-# Compiler les binaires en mode release
-cargo build --release --workspace
+cargo test --locked --workspace
+.\scripts\build-windows.ps1
 ```
 
-Les binaires générés se trouvent dans `target\release\` :
-- `tanox-cybershield-svc.exe` (service Windows)
-- `TanoxCyberShield.exe` (interface native)
-- `TanoxCyberShield-Setup.exe` (installateur et désinstallateur)
+Le script produit un installateur autonome avec les règles intégrées, une archive portable et leurs empreintes SHA-256 dans `dist/QA-Windows-x64/`. Il nécessite Python 3 et les outils de compilation MSVC.
 
 ---
 

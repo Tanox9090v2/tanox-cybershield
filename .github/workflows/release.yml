@@ -24,43 +24,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
-      - name: Build release service and native UI
-        run: cargo build --release -p cybershield-service -p cybershield-ui
-
-      - name: Package payload.zip and Portable ZIP
+      - name: Build and verify standalone Windows packages
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          python -c "
-          import os, zipfile
-          rel = os.path.join('target', 'release')
-          def add_tree(zf, src_dir, arc_prefix):
-              for dp, _, files in os.walk(src_dir):
-                  for fn in files:
-                      full = os.path.join(dp, fn)
-                      relp = os.path.relpath(full, src_dir).replace(os.sep, '/')
-                      zf.write(full, f'{arc_prefix}/{relp}')
-          with zipfile.ZipFile(os.path.join('target', 'payload.zip'), 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-              zf.write(os.path.join(rel, 'tanox-cybershield-svc.exe'), 'tanox-cybershield-svc.exe')
-              zf.write(os.path.join(rel, 'TanoxCyberShield.exe'), 'TanoxCyberShield.exe')
-              add_tree(zf, 'rules', 'rules')
-          with zipfile.ZipFile(os.path.join('release-out', 'TanoxCyberShield-Windows-x64-Portable.zip'), 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-              zf.write(os.path.join(rel, 'tanox-cybershield-svc.exe'), 'TanoxCyberShield/tanox-cybershield-svc.exe')
-              zf.write(os.path.join(rel, 'TanoxCyberShield.exe'), 'TanoxCyberShield/TanoxCyberShield.exe')
-              add_tree(zf, 'rules', 'TanoxCyberShield/rules')
-              for doc in ('README.md', 'README.fr.md', 'LICENSE', 'THIRD_PARTY_LICENSES.md'):
-                  zf.write(doc, f'TanoxCyberShield/{doc}')
-          "
-
-      - name: Build self-contained Windows Setup installer
-        shell: pwsh
-        env:
-          CYBERSHIELD_PAYLOAD_ZIP: ${{ github.workspace }}\target\payload.zip
-        run: |
-          cargo build --release -p cybershield-installer
-          Copy-Item target\release\TanoxCyberShield-Setup.exe release-out\TanoxCyberShield-Setup-Windows-x64.exe -Force
+        run: ./scripts/build-windows.ps1 -OutputDir release-out -SkipChecksums
 
       - uses: actions/upload-artifact@v4
         with:
@@ -81,7 +49,7 @@ jobs:
           sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev pkg-config libgl1-mesa-dev
 
       - name: Run unit tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build release service and native UI
         run: cargo build --release -p cybershield-service -p cybershield-ui
@@ -117,7 +85,7 @@ jobs:
           sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev pkg-config libgl1-mesa-dev
 
       - name: Run unit tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build release service and native UI (arm64)
         run: cargo build --release -p cybershield-service -p cybershield-ui
@@ -150,7 +118,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Build release service and native UI (arm64)
         run: cargo build --release --target aarch64-apple-darwin -p cybershield-service -p cybershield-ui
