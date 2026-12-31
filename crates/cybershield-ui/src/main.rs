@@ -9,13 +9,12 @@ mod views;
 
 use app::CyberShieldApp;
 use cybershield_common::{APP_NAME, DEFAULT_PIPE_NAME};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 struct CliArgs {
     pipe_name: String,
     scan_path: Option<String>,
-    elevated_ipc_file: Option<PathBuf>,
+    elevated_ipc_nonce: Option<String>,
     elevated_req_sha256: Option<String>,
     minimized: bool,
 }
@@ -23,7 +22,7 @@ struct CliArgs {
 fn parse_cli_args() -> CliArgs {
     let mut pipe_name = DEFAULT_PIPE_NAME.to_string();
     let mut scan_path: Option<String> = None;
-    let mut elevated_ipc_file: Option<PathBuf> = None;
+    let mut elevated_ipc_nonce: Option<String> = None;
     let mut elevated_req_sha256: Option<String> = None;
     let mut minimized = false;
 
@@ -45,10 +44,10 @@ fn parse_cli_args() -> CliArgs {
             scan_path = Some(v.to_string());
         } else if arg == "--elevated-ipc" {
             if let Some(v) = args.next() {
-                elevated_ipc_file = Some(PathBuf::from(v));
+                elevated_ipc_nonce = Some(v.to_owned());
             }
         } else if let Some(v) = arg.strip_prefix("--elevated-ipc=") {
-            elevated_ipc_file = Some(PathBuf::from(v));
+            elevated_ipc_nonce = Some(v.to_owned());
         } else if arg == "--req-sha256" {
             if let Some(v) = args.next() {
                 elevated_req_sha256 = Some(v);
@@ -61,7 +60,7 @@ fn parse_cli_args() -> CliArgs {
     CliArgs {
         pipe_name,
         scan_path,
-        elevated_ipc_file,
+        elevated_ipc_nonce,
         elevated_req_sha256,
         minimized,
     }
@@ -71,8 +70,8 @@ fn main() -> eframe::Result<()> {
     let cli = parse_cli_args();
 
     // Silent elevated helper mode triggered via Windows UAC ("runas") for a single privileged IPC command.
-    if let Some(req_file) = cli.elevated_ipc_file {
-        let code = ipc_client::run_elevated_ipc_mode(&req_file, cli.elevated_req_sha256.as_deref());
+    if let Some(nonce) = cli.elevated_ipc_nonce {
+        let code = ipc_client::run_elevated_ipc_mode(&nonce, cli.elevated_req_sha256.as_deref());
         std::process::exit(code);
     }
 
@@ -80,7 +79,7 @@ fn main() -> eframe::Result<()> {
         .with_title(APP_NAME)
         .with_inner_size([1200.0, 780.0])
         .with_min_inner_size([920.0, 620.0])
-        .with_visible(!cli.minimized);
+        .with_visible(!cli.minimized || !cfg!(windows));
 
     if let Some(icon) = tray::load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

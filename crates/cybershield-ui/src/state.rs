@@ -1,11 +1,11 @@
-use cybershield_common::config::{AppConfig, ExclusionRule, ScanSchedule};
+use crate::ipc_client::RequestTag;
+use cybershield_common::config::{AiConfig, AppConfig, ExclusionRule, ScanSchedule};
 use cybershield_common::ipc::IpcRequest;
 use cybershield_common::models::{
     AiExplanation, AiPayloadPreview, AiProvider, AiTestResult, BehaviorAlert, BehaviorCategory,
     DetectedAiServer, HistoryEvent, PauseDuration, ProtectionModule, QuarantineEntry, ReportFormat,
     ScanProgress, ScanType, ServiceStatus, Severity, ThreatDetection,
 };
-use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +92,7 @@ impl ExclusionKind {
 
 #[derive(Debug, Clone)]
 pub struct UacConfirmModal {
+    pub tag: RequestTag,
     pub title: String,
     pub description: String,
     pub request: IpcRequest,
@@ -218,6 +219,7 @@ pub struct AppState {
     pub new_exclusion_value: String,
 
     // AI panel
+    pub ai_draft: AiConfig,
     pub ai_api_key_input: String,
     pub ai_detected_servers: Vec<DetectedAiServer>,
     pub ai_models: Vec<String>,
@@ -237,7 +239,6 @@ pub struct AppState {
     pub active_modal: Option<ActiveModal>,
     pub toasts: Vec<Toast>,
     pub next_toast_id: u64,
-    pub pending_elevated_result: Option<(PathBuf, Instant, String)>,
 
     // Queued actions produced by views
     pub pending_actions: Vec<UiAction>,
@@ -252,6 +253,7 @@ impl AppState {
             service_online: false,
             last_connection_error: None,
             status: None,
+            ai_draft: default_cfg.ai.clone(),
             config: default_cfg,
             scan_progress: ScanProgress::default(),
             schedules_draft,
@@ -286,7 +288,6 @@ impl AppState {
             active_modal: None,
             toasts: Vec::new(),
             next_toast_id: 1,
-            pending_elevated_result: None,
             pending_actions: Vec::new(),
         }
     }
@@ -357,12 +358,30 @@ impl AppState {
         self.clamav_enabled_draft = cfg.clamav.enabled;
         self.clamav_binary_draft = cfg.clamav.binary_path.clone().unwrap_or_default();
         if !self.ai_config_dirty {
-            self.config = cfg;
-        } else {
-            // Preserve user's unsaved AI edits while updating other config fields
-            let ai_draft = self.config.ai.clone();
-            self.config = cfg;
-            self.config.ai = ai_draft;
+            self.ai_draft = cfg.ai.clone();
         }
+        // These fields are controlled by the service, independently of text edits.
+        self.ai_draft.enabled = cfg.ai.enabled;
+        self.ai_draft.has_api_key = cfg.ai.has_api_key;
+        self.config = cfg;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsaved_ai_edits_are_separate_from_persisted_settings() {
+        let mut state = AppState::new();
+        state.ai_draft.model = "draft".into();
+        state.ai_config_dirty = true;
+        let mut cfg = AppConfig::default();
+        cfg.ai.model = "active".into();
+        cfg.ai.enabled = true;
+        state.apply_loaded_config(cfg);
+        assert_eq!(state.config.ai.model, "active");
+        assert_eq!(state.ai_draft.model, "draft");
+        assert!(state.ai_draft.enabled);
     }
 }

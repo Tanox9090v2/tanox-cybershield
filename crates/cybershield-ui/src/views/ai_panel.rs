@@ -80,14 +80,14 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                 AiProvider::LmStudio,
                 AiProvider::OpenAiCompatible,
             ] {
-                let selected = state.config.ai.provider == prov;
+                let selected = state.ai_draft.provider == prov;
                 if ui.selectable_label(selected, prov.label_fr()).clicked() {
-                    let prev_default = state.config.ai.provider.default_url();
-                    state.config.ai.provider = prov;
-                    if state.config.ai.endpoint_url.trim().is_empty()
-                        || state.config.ai.endpoint_url == prev_default
+                    let prev_default = state.ai_draft.provider.default_url();
+                    state.ai_draft.provider = prov;
+                    if state.ai_draft.endpoint_url.trim().is_empty()
+                        || state.ai_draft.endpoint_url == prev_default
                     {
-                        state.config.ai.endpoint_url = prov.default_url().to_string();
+                        state.ai_draft.endpoint_url = prov.default_url().to_string();
                     }
                     state.ai_config_dirty = true;
                 }
@@ -97,11 +97,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         ui.add_space(8.0);
 
         // Endpoint URL + Local/Remote indicator
-        let is_local = is_loopback_endpoint(&state.config.ai.endpoint_url);
+        let is_local = is_loopback_endpoint(&state.ai_draft.endpoint_url);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("URL du serveur :").color(TEXT_PRIMARY));
             let resp = ui.add(
-                egui::TextEdit::singleline(&mut state.config.ai.endpoint_url)
+                egui::TextEdit::singleline(&mut state.ai_draft.endpoint_url)
                     .desired_width(340.0)
                     .hint_text("http://127.0.0.1:11434"),
             );
@@ -120,7 +120,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .checkbox(
-                        &mut state.config.ai.allow_remote_api,
+                        &mut state.ai_draft.allow_remote_api,
                         "Autoriser l'utilisation de cette API distante (une fenêtre d'aperçu JSON et d'accord explicite sera affichée avant chaque envoi)",
                     )
                     .changed()
@@ -141,13 +141,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     .desired_width(260.0)
                     .hint_text("Laisser vide pour Ollama / LM Studio local"),
             );
-            if state.config.ai.has_api_key {
+            if state.ai_draft.has_api_key {
                 theme::status_badge(ui, "Clé enregistrée (chiffrée DPAPI)", SUCCESS_GREEN);
                 if ui
                     .add_enabled(online, theme::danger_button("Effacer la clé"))
                     .clicked()
                 {
-                    state.ai_api_key_input.clear();
                     state.push_action(UiAction::SaveAiConfig {
                         new_api_key_plain: None,
                         clear_api_key: true,
@@ -164,7 +163,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Modèle :").color(TEXT_PRIMARY));
             let model_edit = ui.add(
-                egui::TextEdit::singleline(&mut state.config.ai.model)
+                egui::TextEdit::singleline(&mut state.ai_draft.model)
                     .desired_width(230.0)
                     .hint_text("ex: llama3.2, mistral, gpt-4o-mini"),
             );
@@ -179,10 +178,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     .show_ui(ui, |ui| {
                         for m in &state.ai_models {
                             if ui
-                                .selectable_label(state.config.ai.model == *m, m)
+                                .selectable_label(state.ai_draft.model == *m, m)
                                 .clicked()
                             {
-                                state.config.ai.model = m.clone();
+                                state.ai_draft.model = m.clone();
                                 state.ai_config_dirty = true;
                             }
                         }
@@ -192,7 +191,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             ui.label(RichText::new("Délai max :").color(TEXT_SECONDARY));
             if ui
                 .add(
-                    egui::DragValue::new(&mut state.config.ai.timeout_secs)
+                    egui::DragValue::new(&mut state.ai_draft.timeout_secs)
                         .range(3..=120)
                         .suffix(" s"),
                 )
@@ -205,7 +204,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         ui.add_space(6.0);
         if ui
             .checkbox(
-                &mut state.config.ai.technical_metadata_only,
+                &mut state.ai_draft.technical_metadata_only,
                 "Envoyer uniquement des métadonnées techniques (empreinte SHA-256, règles déclenchées, chemin anonymisé <USER>, jamais le fichier entier)",
             )
             .changed()
@@ -242,8 +241,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                 .clicked()
             {
                 state.push_action(UiAction::ListAiModels {
-                    provider: state.config.ai.provider,
-                    endpoint_url: state.config.ai.endpoint_url.clone(),
+                    provider: state.ai_draft.provider,
+                    endpoint_url: state.ai_draft.endpoint_url.clone(),
                     api_key_override: api_key_override.clone(),
                 });
             }
@@ -253,9 +252,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                 .clicked()
             {
                 state.push_action(UiAction::TestAiConnection {
-                    provider: state.config.ai.provider,
-                    endpoint_url: state.config.ai.endpoint_url.clone(),
-                    model: state.config.ai.model.clone(),
+                    provider: state.ai_draft.provider,
+                    endpoint_url: state.ai_draft.endpoint_url.clone(),
+                    model: state.ai_draft.model.clone(),
                     api_key_override: api_key_override.clone(),
                 });
             }
@@ -305,10 +304,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add(theme::primary_button("Utiliser")).clicked() {
-                                    state.config.ai.provider = srv.provider;
-                                    state.config.ai.endpoint_url = srv.endpoint_url.clone();
+                                    state.ai_draft.provider = srv.provider;
+                                    state.ai_draft.endpoint_url = srv.endpoint_url.clone();
                                     if let Some(first_model) = srv.models.first() {
-                                        state.config.ai.model = first_model.clone();
+                                        state.ai_draft.model = first_model.clone();
                                     }
                                     state.ai_models = srv.models.clone();
                                     state.ai_config_dirty = true;

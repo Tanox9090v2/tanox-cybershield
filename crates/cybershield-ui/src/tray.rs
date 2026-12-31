@@ -42,7 +42,7 @@ mod win_tray {
 
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_tooltip("Tanox CyberShield — Protection active")
+                .with_tooltip("Tanox CyberShield — Ouvrir le tableau de bord")
                 .with_icon(icon)
                 .build()
                 .ok()?;

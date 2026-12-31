@@ -1,5 +1,5 @@
 use crate::ipc_client::{
-    self, is_admin_required_error, ElevatedIpcOutcome, IpcClientError, IpcWorker, RequestTag,
+    self, is_admin_required_error, IpcClientError, IpcWorker, RequestTag,
 };
 use crate::state::{
     ActiveModal, AppState, DeleteQuarantineModal, RemoteAiConsentModal, RestoreQuarantineModal,
@@ -22,7 +22,14 @@ use egui::{
 };
 use std::time::{Duration, Instant};
 
+struct PendingElevation {
+    reply: std::sync::mpsc::Receiver<Result<IpcResponse, String>>,
+    started: Instant,
+    action: UacConfirmModal,
+}
+
 pub struct CyberShieldApp {
+    pending_elevated_result: Option<PendingElevation>,
     state: AppState,
     ipc: IpcWorker,
     tray: Option<SystemTray>,
@@ -46,6 +53,9 @@ impl CyberShieldApp {
         ipc.bind_context(&cc.egui_ctx);
 
         let tray = SystemTray::try_create();
+        if tray.is_none() {
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        }
         let logo_texture = load_logo_texture(&cc.egui_ctx);
 
         let mut state = AppState::new();
@@ -56,6 +66,7 @@ impl CyberShieldApp {
         let now = Instant::now();
         Self {
             state,
+            pending_elevated_result: None,
             ipc,
             tray,
             logo_texture,
@@ -190,71 +201,65 @@ impl CyberShieldApp {
             }
         }
 
-        // Poll elevated UAC one-shot IPC result file if active
-        if let Some((res_path, started, label)) = self.state.pending_elevated_result.clone() {
-            if res_path.exists() {
-                if let Ok(raw) = std::fs::read_to_string(&res_path) {
-                    let _ = std::fs::remove_file(&res_path);
-                    self.state.pending_elevated_result = None;
-                    match serde_json::from_str::<ElevatedIpcOutcome>(&raw) {
-                        Ok(outcome) => {
-                            if outcome.ok {
-                                let msg = match outcome.response {
-                                    Some(IpcResponse::Ok {
-                                        data: IpcPayload::Ack { message },
-                                    }) => message,
-                                    _ => format!("{} : opération effectuée avec succès.", label),
-                                };
-                                self.state.add_toast(
-                                    "Action administrateur réussie",
-                                    msg,
-                                    ToastLevel::Success,
-                                    false,
-                                );
-                                self.state.schedules_dirty = false;
-                                self.state.ai_config_dirty = false;
-                                self.state.ai_api_key_input.clear();
-                                self.state.signature_busy = false;
-                                self.refresh_all_data();
-                            } else {
-                                let err_msg = outcome
-                                    .error_message
-                                    .or_else(|| match outcome.response {
-                                        Some(IpcResponse::Error { message, .. }) => Some(message),
-                                        _ => None,
-                                    })
-                                    .unwrap_or_else(|| "Erreur inconnue".to_string());
-                                self.state.signature_busy = false;
-                                self.state.add_toast(
-                                    "Échec de l'action administrateur",
-                                    err_msg,
-                                    ToastLevel::Error,
-                                    true,
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            self.state.signature_busy = false;
-                            self.state.add_toast(
-                                "Réponse UAC illisible",
-                                e.to_string(),
-                                ToastLevel::Error,
-                                true,
-                            );
-                        }
+        if let Some(pending) = self.pending_elevated_result.take() {
+            use std::sync::mpsc::TryRecvError;
+            let result = match pending.reply.try_recv() {
+                Ok(Ok(IpcResponse::Ok { mut data })) => {
+                    // The helper is elevated. The original interface remains a standard client.
+                    if let IpcPayload::Status(status) = &mut data {
+                        status.caller_is_admin = false;
                     }
+                    self.complete_action(pending.action.tag, &pending.action.request, data);
+                    self.refresh_all_data();
+                    return;
                 }
-            } else if now.duration_since(started) > Duration::from_secs(45) {
-                self.state.pending_elevated_result = None;
-                self.state.signature_busy = false;
-                self.state.add_toast(
-                    "Délai UAC expiré",
-                    "Aucune réponse reçue de l'assistant élevé. Réessayez si nécessaire.",
-                    ToastLevel::Warning,
-                    false,
-                );
-            }
+                Ok(Ok(IpcResponse::Error { code, message })) => format!("{code} · {message}"),
+                Ok(Err(message)) => message,
+                Err(TryRecvError::Disconnected) => "Assistant administrateur interrompu.".into(),
+                Err(TryRecvError::Empty) if pending.started.elapsed() < Duration::from_secs(180) => {
+                    self.pending_elevated_result = Some(pending);
+                    return;
+                }
+                Err(TryRecvError::Empty) => "Délai dépassé. Vérifiez le résultat avant de réessayer.".into(),
+            };
+            self.state.signature_busy = false;
+            self.state.ai_busy = false;
+            self.state.add_toast("Action administrateur", result, ToastLevel::Error, true);
         }
+    }
+
+    fn complete_action(&mut self, tag: RequestTag, request: &IpcRequest, data: IpcPayload) {
+        match request {
+            IpcRequest::UpdateSchedules { .. } => self.state.schedules_dirty = false,
+            IpcRequest::UpdateConfig { clear_api_key, .. } if matches!(tag, RequestTag::SaveAi) => {
+                if !clear_api_key {
+                    self.state.ai_config_dirty = false;
+                }
+                self.state.ai_api_key_input.clear();
+            }
+            _ => {}
+        }
+        if matches!(data, IpcPayload::Config(_) | IpcPayload::Status(_)) && request.requires_admin() {
+            self.state.add_toast("Protection", "Modification enregistrée.", ToastLevel::Success, false);
+        }
+        if let IpcPayload::QuarantineItem(item) = &data {
+            let (title, message) = match request {
+                IpcRequest::RestoreQuarantine { .. } => (
+                    "Fichier restauré",
+                    format!("Restauration à l’emplacement d’origine · {}", item.original_path),
+                ),
+                IpcRequest::DeleteQuarantineConfirmed { .. } => (
+                    "Suppression confirmée",
+                    format!("{} a été supprimé de la quarantaine.", item.file_name),
+                ),
+                _ => (
+                    "Fichier isolé en quarantaine",
+                    format!("{} a été chiffré et déplacé en quarantaine.", item.file_name),
+                ),
+            };
+            self.state.add_toast(title, message, ToastLevel::Success, false);
+        }
+        self.handle_ipc_payload(tag, data);
     }
 
     fn refresh_all_data(&self) {
@@ -277,7 +282,7 @@ impl CyberShieldApp {
         for ev in events {
             match ev.result {
                 Err(err) => {
-                    if matches!(err, IpcClientError::ServiceOffline(_)) {
+                    if matches!(err, IpcClientError::ServiceOffline(_)) || matches!(ev.tag, RequestTag::PollStatus) {
                         self.state.service_online = false;
                         self.state.last_connection_error = Some(err.to_string());
                     }
@@ -316,10 +321,17 @@ impl CyberShieldApp {
                     }
                 }
                 Ok(resp) => {
-                    let was_offline = !self.state.service_online;
-                    self.state.service_online = true;
-                    self.state.last_connection_error = None;
+                    if matches!(ev.tag, RequestTag::PollStatus) {
+                        if let IpcResponse::Error { message, .. } = &resp {
+                            self.state.service_online = false;
+                            self.state.last_connection_error = Some(message.clone());
+                            continue;
+                        }
+                    }
+                    let was_offline = !self.state.service_online && matches!(resp, IpcResponse::Ok { data: IpcPayload::Status(_) });
                     if was_offline {
+                        self.state.service_online = true;
+                        self.state.last_connection_error = None;
                         self.ipc.send(RequestTag::LoadConfig, IpcRequest::GetConfig);
                         self.ipc
                             .send(RequestTag::LoadQuarantine, IpcRequest::ListQuarantine);
@@ -335,6 +347,10 @@ impl CyberShieldApp {
                     if is_admin_required_error(&resp) {
                         self.state.signature_busy = false;
                         self.state.ai_busy = false;
+                        if self.pending_elevated_result.is_some() || self.state.active_modal.is_some() {
+                            self.state.add_toast("Action en attente", "Terminez la confirmation en cours puis réessayez.", ToastLevel::Warning, true);
+                            continue;
+                        }
                         let desc = match &resp {
                             IpcResponse::Error { message, .. } => message.clone(),
                             _ => "Cette action protégée requiert des droits administrateur.".to_string(),
@@ -349,11 +365,15 @@ impl CyberShieldApp {
                             RequestTag::RollbackSignatures => {
                                 "Confirmation administrateur — Rollback de la base".to_string()
                             }
+                            RequestTag::SaveAi => "Enregistrer les réglages IA".into(),
+                            RequestTag::TestAiConnection => "Tester la connexion IA".into(),
+                            RequestTag::ListAiModels => "Charger la liste des modèles IA".into(),
                             _ => "Confirmation administrateur requise (UAC)".to_string(),
                         };
                         self.state.active_modal = Some(ActiveModal::UacConfirm(UacConfirmModal {
                             title,
                             description: desc,
+                            tag: ev.tag,
                             request: ev.request,
                         }));
                         continue;
@@ -376,7 +396,7 @@ impl CyberShieldApp {
                             }
                         }
                         IpcResponse::Ok { data } => {
-                            self.handle_ipc_payload(ev.tag, data);
+                            self.complete_action(ev.tag, &ev.request, data);
                         }
                     }
                 }
@@ -407,8 +427,11 @@ impl CyberShieldApp {
                 }
             }
             (_, IpcPayload::ReportContent { .. }) => {}
-            (_, IpcPayload::Status(s)) => {
+            (tag, IpcPayload::Status(s)) => {
                 self.state.status = Some(s);
+                if !matches!(tag, RequestTag::PollStatus) {
+                    self.ipc.send(RequestTag::LoadConfig, IpcRequest::GetConfig);
+                }
             }
             (_, IpcPayload::Config(cfg)) => {
                 self.state.apply_loaded_config(cfg);
@@ -432,13 +455,7 @@ impl CyberShieldApp {
             (_, IpcPayload::QuarantineList(list)) => {
                 self.state.quarantine = list;
             }
-            (_, IpcPayload::QuarantineItem(item)) => {
-                self.state.add_toast(
-                    "Fichier isolé en quarantaine",
-                    format!("{} a été chiffré et déplacé en quarantaine.", item.file_name),
-                    ToastLevel::Success,
-                    false,
-                );
+            (_, IpcPayload::QuarantineItem(_)) => {
                 self.ipc
                     .send(RequestTag::LoadQuarantine, IpcRequest::ListQuarantine);
                 self.ipc
@@ -558,9 +575,6 @@ impl CyberShieldApp {
                 );
             }
             (RequestTag::UserAction { label }, IpcPayload::Ack { message }) => {
-                self.state.schedules_dirty = false;
-                self.state.ai_config_dirty = false;
-                self.state.ai_api_key_input.clear();
                 self.state.add_toast(label, message, ToastLevel::Success, false);
                 self.refresh_all_data();
             }
@@ -800,11 +814,12 @@ impl CyberShieldApp {
                     new_api_key_plain,
                     clear_api_key,
                 } => {
-                    let cfg = self.state.config.clone();
+                    let mut cfg = self.state.config.clone();
+                    if !clear_api_key {
+                        cfg.ai = self.state.ai_draft.clone();
+                    }
                     self.ipc.send(
-                        RequestTag::UserAction {
-                            label: "Enregistrement réglages IA".to_string(),
-                        },
+                        RequestTag::SaveAi,
                         IpcRequest::UpdateConfig {
                             config: cfg,
                             new_api_key_plain,
@@ -1117,7 +1132,7 @@ impl CyberShieldApp {
                             }),
                         );
                     });
-                    if self.state.pending_elevated_result.is_some() {
+                    if self.pending_elevated_result.is_some() {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
@@ -1189,9 +1204,12 @@ impl CyberShieldApp {
                                     self.ipc.pipe_name(),
                                     &uac.request,
                                 ) {
-                                    Ok(res_path) => {
-                                        self.state.pending_elevated_result =
-                                            Some((res_path, Instant::now(), uac.title.clone()));
+                                    Ok(reply) => {
+                                        self.pending_elevated_result = Some(PendingElevation {
+                                            reply,
+                                            started: Instant::now(),
+                                            action: uac.clone(),
+                                        });
                                         self.state.active_modal = None;
                                     }
                                     Err(err) => {
@@ -1512,7 +1530,7 @@ impl eframe::App for CyberShieldApp {
 
         // Keep periodic refresh alive without burning CPU
         let repaint_delay = if matches!(self.state.scan_progress.status, ScanStatus::Running)
-            || self.state.pending_elevated_result.is_some()
+            || self.pending_elevated_result.is_some()
         {
             Duration::from_millis(250)
         } else {
@@ -1567,4 +1585,65 @@ fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
 #[allow(dead_code)]
 fn _unused_card_ref() -> Color32 {
     BG_CARD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cybershield_common::models::{AiProvider, AiTestResult};
+
+    fn test_app() -> CyberShieldApp {
+        CyberShieldApp {
+            state: AppState::new(),
+            ipc: IpcWorker::spawn(String::new()),
+            tray: None,
+            logo_texture: None,
+            last_status_poll: Instant::now(),
+            last_scan_poll: Instant::now(),
+            allow_quit: false,
+            startup_scan_path: None,
+            did_initial_load: true,
+            pending_elevated_result: None,
+        }
+    }
+
+    #[test]
+    fn ai_failure_does_not_turn_into_uac_success_or_erase_other_edits() {
+        let mut app = test_app();
+        app.state.schedules_dirty = true;
+        app.state.ai_config_dirty = true;
+        app.state.ai_busy = true;
+        let request = IpcRequest::TestAiConnection {
+            provider: AiProvider::Ollama,
+            endpoint_url: String::new(),
+            model: String::new(),
+            api_key_override: None,
+        };
+        let response = AiTestResult {
+            ok: false,
+            message: "Indisponible".into(),
+            latency_ms: 0,
+            models_found: vec!["local".into()],
+        };
+        app.complete_action(RequestTag::TestAiConnection, &request, IpcPayload::AiTest(response));
+        assert_eq!(app.state.ai_models, vec!["local"]);
+        assert!(!app.state.ai_busy);
+        assert!(!app.state.ai_test_result.unwrap().ok);
+        assert!(app.state.schedules_dirty && app.state.ai_config_dirty);
+        assert_eq!(app.state.toasts.last().unwrap().level, ToastLevel::Warning);
+    }
+
+    #[test]
+    fn saving_schedule_only_resets_its_own_draft() {
+        let mut app = test_app();
+        app.state.schedules_dirty = true;
+        app.state.ai_config_dirty = true;
+        app.complete_action(
+            RequestTag::UserAction { label: String::new() },
+            &IpcRequest::UpdateSchedules { schedules: vec![] },
+            IpcPayload::Config(Default::default()),
+        );
+        assert!(!app.state.schedules_dirty);
+        assert!(app.state.ai_config_dirty);
+    }
 }

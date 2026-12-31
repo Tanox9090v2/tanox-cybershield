@@ -1,11 +1,12 @@
 use cybershield_common::ipc::{read_frame, write_frame, IpcRequest, IpcResponse};
 use cybershield_common::models::ThreatDetection;
-use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+#[path = "elevation.rs"]
+mod elevation;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub enum IpcClientError {
@@ -29,11 +30,11 @@ pub fn normalize_pipe_name(raw: &str) -> String {
     }
     #[cfg(windows)]
     {
-        if trimmed.starts_with(r"\\.\pipe\") || trimmed.starts_with(r"\\") {
-            trimmed.to_string()
-        } else {
-            format!(r"\\.\pipe\{}", trimmed)
+        let local = trimmed.strip_prefix(r"\\.\pipe\").unwrap_or(trimmed);
+        if local.is_empty() || local.contains(['\\', '/', ':', '\0']) {
+            return String::new();
         }
+        format!(r"\\.\pipe\{}", local)
     }
     #[cfg(not(windows))]
     {
@@ -56,21 +57,16 @@ pub enum RequestTag {
     LoadQuarantine,
     LoadBehaviorAlerts,
     LoadHistory,
-    UserAction {
-        label: String,
-    },
+    UserAction { label: String },
+    SaveAi,
     DetectAiServers,
     ListAiModels,
     TestAiConnection,
-    BuildAiPreview {
-        threat: ThreatDetection,
-    },
+    BuildAiPreview { threat: ThreatDetection },
     ExplainWithAi,
     UpdateSignatures,
     RollbackSignatures,
-    ExportReport {
-        output_path: String,
-    },
+    ExportReport { output_path: String },
 }
 
 pub struct WorkerEvent {
@@ -166,11 +162,11 @@ pub fn send_request_sync(pipe_name: &str, req: &IpcRequest) -> Result<IpcRespons
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{
         GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ,
-        GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, SECURITY_IDENTIFICATION,
-        SECURITY_SQOS_PRESENT,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_WRITE_DATA, OPEN_EXISTING,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
@@ -181,7 +177,7 @@ pub fn send_request_sync(pipe_name: &str, req: &IpcRequest) -> Result<IpcRespons
         let h = unsafe {
             CreateFileW(
                 wide_pipe.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                GENERIC_READ | FILE_WRITE_DATA,
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -258,173 +254,37 @@ pub fn send_request_sync(
     ))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ElevatedIpcJob {
-    pub pipe_name: String,
-    pub request: IpcRequest,
-    pub response_path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ElevatedIpcOutcome {
-    pub ok: bool,
-    pub response: Option<IpcResponse>,
-    pub error_message: Option<String>,
-}
-
-/// Launches a silent elevated instance of `TanoxCyberShield.exe --elevated-ipc <req_file> --req-sha256 <hex>`
-/// via Windows UAC (`runas`). Passing the SHA-256 digest on the immutable UAC command line prevents any
-/// TOCTOU tampering of the temp file before or during UAC approval.
-#[cfg(windows)]
-pub fn launch_elevated_ipc(_pipe_name: &str, request: &IpcRequest) -> Result<PathBuf, String> {
-    use sha2::{Digest, Sha256};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Impossible de localiser l'exécutable : {}", e))?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let temp_dir = std::env::temp_dir();
-    let base_name = format!("tanox_uac_{}_{}", pid, ts);
-    let req_path = temp_dir.join(format!("{}.req.json", base_name));
-    let res_path = temp_dir.join(format!("{}.res.json", base_name));
-
-    let job = ElevatedIpcJob {
-        pipe_name: cybershield_common::DEFAULT_PIPE_NAME.to_string(),
-        request: request.clone(),
-        response_path: String::new(), // Never trusted from JSON; derived strictly inside elevated helper
-    };
-    let json = serde_json::to_string(&job)
-        .map_err(|e| format!("Erreur sérialisation requête UAC : {}", e))?;
-    let mut hasher = Sha256::new();
-    hasher.update(json.as_bytes());
-    let req_sha256 = hex::encode(hasher.finalize());
-
-    std::fs::write(&req_path, &json)
-        .map_err(|e| format!("Impossible d'écrire le fichier temporaire UAC : {}", e))?;
-
-    let verb = to_wide_null("runas");
-    let file = to_wide_null(&exe.to_string_lossy());
-    let params = to_wide_null(&format!(
-        "--elevated-ipc \"{}\" --req-sha256 {}",
-        req_path.display(),
-        req_sha256
-    ));
-
-    let rc = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            std::ptr::null(),
-            SW_HIDE,
-        )
-    } as isize;
-
-    if rc <= 32 {
-        let _ = wipe_and_delete(&req_path);
-        return Err(
-            "Élévation administrateur (UAC) annulée ou refusée par l'utilisateur.".to_string(),
-        );
+pub fn launch_elevated_ipc(
+    pipe_name: &str,
+    request: &IpcRequest,
+) -> Result<Receiver<Result<IpcResponse, String>>, String> {
+    if pipe_name != cybershield_common::DEFAULT_PIPE_NAME || !request.requires_admin() {
+        return Err("Commande administrateur refusée sur ce canal.".into());
     }
-
-    Ok(res_path)
-}
-
-#[cfg(not(windows))]
-pub fn launch_elevated_ipc(_pipe_name: &str, _request: &IpcRequest) -> Result<PathBuf, String> {
-    Err("Élévation UAC disponible uniquement sur Windows.".to_string())
-}
-
-fn wipe_and_delete(path: &Path) -> std::io::Result<()> {
-    if let Ok(meta) = std::fs::metadata(path) {
-        let zeros = vec![0u8; (meta.len() as usize).min(256 * 1024)];
-        let _ = std::fs::write(path, zeros);
-    }
-    std::fs::remove_file(path)
-}
-
-/// Runs inside the short-lived elevated child process (`TanoxCyberShield.exe --elevated-ipc <file> --req-sha256 <hex>`).
-/// Verifies the immutable SHA-256 hash before parsing, connects ONLY to `DEFAULT_PIPE_NAME`,
-/// and derives the `.res.json` output strictly inside the same directory without trusting any path from JSON.
-pub fn run_elevated_ipc_mode(req_path: &Path, expected_sha256: Option<&str>) -> i32 {
-    use sha2::{Digest, Sha256};
-
-    let Some(expected) = expected_sha256.filter(|s| s.len() == 64) else {
-        let _ = wipe_and_delete(req_path);
-        return 4;
-    };
-
-    // Refuse symlinked temp request files
-    if std::fs::symlink_metadata(req_path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
+    #[cfg(windows)]
     {
-        return 5;
+        let request = request.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("cybershield-uac".into())
+            .spawn(move || {
+                let _ = tx.send(elevation::exchange(&request).map_err(|e| e.to_string()));
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rx)
     }
+    #[cfg(not(windows))]
+    Err("Élévation UAC disponible uniquement sur Windows.".into())
+}
 
-    let raw_bytes = match std::fs::read(req_path) {
-        Ok(b) => b,
-        Err(_) => return 2,
-    };
-    let _ = wipe_and_delete(req_path);
-
-    let mut hasher = Sha256::new();
-    hasher.update(&raw_bytes);
-    let actual_sha256 = hex::encode(hasher.finalize());
-    if !actual_sha256.eq_ignore_ascii_case(expected) {
-        // TOCTOU tampering detected: abort immediately without executing any privileged command!
-        return 6;
+pub fn run_elevated_ipc_mode(nonce: &str, expected: Option<&str>) -> i32 {
+    #[cfg(windows)]
+    if elevation::run(nonce, expected.unwrap_or_default()).is_ok() {
+        return 0;
     }
-
-    let job: ElevatedIpcJob = match serde_json::from_slice(&raw_bytes) {
-        Ok(j) => j,
-        Err(_) => return 3,
-    };
-
-    // ALWAYS connect strictly to the hardcoded official service Named Pipe (never trust JSON pipe_name)
-    let outcome = match send_request_sync(cybershield_common::DEFAULT_PIPE_NAME, &job.request) {
-        Ok(resp) => {
-            let ok = matches!(resp, IpcResponse::Ok { .. });
-            ElevatedIpcOutcome {
-                ok,
-                response: Some(resp),
-                error_message: None,
-            }
-        }
-        Err(err) => ElevatedIpcOutcome {
-            ok: false,
-            response: None,
-            error_message: Some(err.to_string()),
-        },
-    };
-
-    // Derive response file strictly from validated `req_path` (replace `.req.json` -> `.res.json`)
-    if let Some(fname) = req_path.file_name().and_then(|s| s.to_str()) {
-        if let Some(stem) = fname.strip_suffix(".req.json") {
-            if let Some(parent) = req_path.parent() {
-                let derived_res = parent.join(format!("{}.res.json", stem));
-                if let Ok(json) = serde_json::to_string(&outcome) {
-                    let _ = std::fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&derived_res)
-                        .and_then(|mut f| std::io::Write::write_all(&mut f, json.as_bytes()));
-                }
-            }
-        }
-    }
-
-    if outcome.ok {
-        0
-    } else {
-        1
-    }
+    #[cfg(not(windows))]
+    let _ = (nonce, expected);
+    1
 }
 
 /// Requests Windows UAC to start the TanoxCyberShieldSvc Windows Service using absolute System32\sc.exe.
@@ -433,10 +293,15 @@ pub fn launch_start_service_elevated() -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let sc_path = format!(r"{}\System32\sc.exe", sys_root);
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut file = vec![0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(file.as_mut_ptr(), file.len() as u32) } as usize;
+    if len == 0 || len >= file.len() {
+        return Err("Impossible de localiser le dossier système de Windows.".to_owned());
+    }
+    file.truncate(len);
+    file.extend(to_wide_null(r"\sc.exe"));
     let verb = to_wide_null("runas");
-    let file = to_wide_null(&sc_path);
     let params = to_wide_null(&format!("start {}", cybershield_common::SERVICE_NAME));
 
     let rc = unsafe {
@@ -451,9 +316,7 @@ pub fn launch_start_service_elevated() -> Result<(), String> {
     } as isize;
 
     if rc <= 32 {
-        return Err(
-            "Démarrage du service annulé ou refusé par l'utilisateur (UAC).".to_string(),
-        );
+        return Err("Démarrage du service annulé ou refusé par l'utilisateur (UAC).".to_string());
     }
     Ok(())
 }
