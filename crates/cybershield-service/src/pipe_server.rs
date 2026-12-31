@@ -34,9 +34,11 @@ mod win_pipe {
     const SECURITY_BUILTIN_DOMAIN_RID: u32 = 0x00000020;
     const DOMAIN_ALIAS_RID_ADMINS: u32 = 0x00000220;
 
-    /// SDDL granting local read/write to SYSTEM, Builtin Administrators, and Authenticated Users
-    /// while strictly blocking anonymous and remote network clients (combined with PIPE_REJECT_REMOTE_CLIENTS).
-    const PIPE_SDDL: &str = "D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;AU)";
+    // FILE_GENERIC_READ | FILE_WRITE_DATA. GENERIC_WRITE would also give every
+    // local user FILE_CREATE_PIPE_INSTANCE, allowing a competing server.
+    const SERVICE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12008b;;;AU)";
+    // Foreground mode is restricted to the owner, SYSTEM and administrators.
+    const FOREGROUND_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
 
     struct PipeHandle(HANDLE);
     unsafe impl Send for PipeHandle {}
@@ -44,7 +46,6 @@ mod win_pipe {
     impl Drop for PipeHandle {
         fn drop(&mut self) {
             unsafe {
-                let _ = FlushFileBuffers(self.0);
                 let _ = DisconnectNamedPipe(self.0);
                 let _ = CloseHandle(self.0);
             }
@@ -169,14 +170,17 @@ mod win_pipe {
         })();
 
         unsafe {
-            let _ = RevertToSelf();
+            if RevertToSelf() == 0 {
+                // The worker must never dispatch a request under the client identity.
+                std::process::abort();
+            }
         }
         is_admin
     }
 
-    fn create_secured_pipe_instance(pipe_name: &str, is_first_instance: bool) -> Result<PipeHandle> {
+    fn create_secured_pipe_instance(pipe_name: &str, is_first_instance: bool, sddl: &str) -> Result<PipeHandle> {
         let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-        let wide_sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
 
         let mut sd_ptr: *mut c_void = std::ptr::null_mut();
         let sd_ok = unsafe {
@@ -212,7 +216,7 @@ mod win_pipe {
                 wide_name.as_ptr(),
                 open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                MAX_CONCURRENT_IPC_CLIENTS as u32,
+                (MAX_CONCURRENT_IPC_CLIENTS + 2) as u32,
                 65536,
                 65536,
                 0,
@@ -220,12 +224,12 @@ mod win_pipe {
             )
         };
 
+        let err = unsafe { GetLastError() };
         unsafe {
             LocalFree(sd_ptr);
         }
 
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            let err = unsafe { GetLastError() };
             return Err(anyhow!(
                 "CreateNamedPipeW({}) échoué (code Windows {})",
                 pipe_name,
@@ -248,13 +252,23 @@ mod win_pipe {
         state: Arc<ServiceState>,
         running: Arc<AtomicBool>,
     ) -> Result<()> {
+        run_with_ready(pipe_name, state, running, || Ok(()))
+    }
+
+    pub fn run_with_ready(
+        pipe_name: String,
+        state: Arc<ServiceState>,
+        running: Arc<AtomicBool>,
+        ready: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let sddl = if state.running_as_service { SERVICE_SDDL } else { FOREGROUND_SDDL };
+        let mut listener = create_secured_pipe_instance(&pipe_name, true, sddl)?;
+        ready()?;
         tracing::info!("Serveur Named Pipe prêt sur {}", pipe_name);
         let active_clients = Arc::new(AtomicUsize::new(0));
-        let mut first_instance = true;
 
         while running.load(Ordering::SeqCst) {
-            let pipe = create_secured_pipe_instance(&pipe_name, first_instance)?;
-            first_instance = false;
+            let pipe = listener;
             let connected = unsafe { ConnectNamedPipe(pipe.0, std::ptr::null_mut()) };
             if connected == 0 {
                 let err = unsafe { GetLastError() };
@@ -262,6 +276,7 @@ mod win_pipe {
                     if !running.load(Ordering::SeqCst) {
                         break;
                     }
+                    listener = create_secured_pipe_instance(&pipe_name, false, sddl)?;
                     continue;
                 }
             }
@@ -270,20 +285,24 @@ mod win_pipe {
                 break;
             }
 
-            if active_clients.load(Ordering::SeqCst) >= MAX_CONCURRENT_IPC_CLIENTS {
-                tracing::warn!("Limite de clients IPC simultanés atteinte ({})", MAX_CONCURRENT_IPC_CLIENTS);
-                drop(pipe);
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                continue;
+            // Keep the connected instance open until its replacement exists.
+            // Reserve slots for the listener and a disconnected instance being replaced.
+            while active_clients.load(Ordering::SeqCst) >= MAX_CONCURRENT_IPC_CLIENTS {
+                if !running.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
             }
-
+            listener = create_secured_pipe_instance(&pipe_name, false, sddl)?;
             active_clients.fetch_add(1, Ordering::SeqCst);
-            let guard_counter = Arc::clone(&active_clients);
+            let guard = ActiveClientGuard(Arc::clone(&active_clients));
             let st = Arc::clone(&state);
-            thread::Builder::new()
+            if let Err(err) = thread::Builder::new()
                 .name("tanox-ipc-client".to_string())
                 .spawn(move || {
-                    let _guard = ActiveClientGuard(guard_counter);
+                    let _guard = guard;
+                    // Release the OS instance before decrementing the worker count.
+                    let pipe = pipe;
                     let mut stream = PipeStream(&pipe);
                     // Handle one or more framed requests on the connection until EOF/disconnect
                     while let Ok(req) = read_frame::<_, IpcRequest>(&mut stream) {
@@ -293,11 +312,61 @@ mod win_pipe {
                             break;
                         }
                     }
-                })
-                .ok();
+                }) {
+                    tracing::warn!("Impossible de créer le thread IPC : {}", err);
+                }
         }
 
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_WRITE_DATA, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        };
+
+        #[test]
+        fn least_privilege_ui_can_send_a_framed_request() {
+            for sddl in [SERVICE_SDDL, FOREGROUND_SDDL] {
+                let name = format!(r"\\.\pipe\cybershield-test-{}", uuid::Uuid::new_v4());
+                let pipe = create_secured_pipe_instance(&name, true, sddl).unwrap();
+                assert!(create_secured_pipe_instance(&name, true, sddl).is_err());
+                let mut client = std::fs::OpenOptions::new()
+                    .access_mode(GENERIC_READ | FILE_WRITE_DATA)
+                    .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                    .open(&name).unwrap();
+                if unsafe { ConnectNamedPipe(pipe.0, std::ptr::null_mut()) } == 0 {
+                    assert_eq!(unsafe { GetLastError() }, ERROR_PIPE_CONNECTED);
+                }
+                // File::flush on pipes can wait for the other end. Serialize first.
+                let mut frame = Vec::new();
+                write_frame(&mut frame, &IpcRequest::Ping).unwrap();
+                client.write_all(&frame).unwrap();
+                assert!(matches!(read_frame::<_, IpcRequest>(&mut PipeStream(&pipe)).unwrap(), IpcRequest::Ping));
+                let mut member = 0;
+                let mut sid = std::ptr::null_mut();
+                unsafe {
+                    assert_ne!(AllocateAndInitializeSid(&SECURITY_NT_AUTHORITY, 2,
+                        SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                        0, 0, 0, 0, 0, 0, &mut sid), 0);
+                    assert_ne!(CheckTokenMembership(std::ptr::null_mut(), sid, &mut member), 0);
+                    FreeSid(sid);
+                }
+                assert_eq!(check_pipe_client_is_elevated_admin(pipe.0), member != 0);
+            }
+        }
+
+        #[test]
+        fn enough_foreground_instances_for_full_worker_pool_and_listener() {
+            let name = format!(r"\\.\pipe\cybershield-test-{}", uuid::Uuid::new_v4());
+            let _pipes: Vec<_> = (0..MAX_CONCURRENT_IPC_CLIENTS + 2)
+                .map(|index| create_secured_pipe_instance(&name, index == 0, FOREGROUND_SDDL).unwrap())
+                .collect();
+        }
     }
 
     /// Connects briefly to unblock a waiting `ConnectNamedPipe` call during clean service shutdown.
@@ -392,7 +461,7 @@ mod unix_pipe {
 }
 
 #[cfg(windows)]
-pub use win_pipe::{poke_pipe_for_shutdown, run_pipe_server};
+pub use win_pipe::{poke_pipe_for_shutdown, run_pipe_server, run_with_ready};
 
 #[cfg(unix)]
 pub use unix_pipe::{poke_pipe_for_shutdown, run_pipe_server};

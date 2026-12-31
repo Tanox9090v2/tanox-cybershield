@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use cybershield_common::config::{AppConfig, ExclusionRule};
+use cybershield_common::config::AppConfig;
 use cybershield_common::dpapi::{self, DpapiScope};
 use cybershield_common::ipc::{IpcPayload, IpcRequest, IpcResponse};
 use cybershield_common::models::{
@@ -48,6 +48,29 @@ pub struct ServiceState {
     pub scan_progress: Arc<Mutex<ScanProgress>>,
     pub scan_control: Mutex<Option<Arc<ScanControl>>>,
     sys_metrics: Mutex<sysinfo::System>,
+}
+
+fn matching_ai_key(cfg: &AppConfig, target: &str) -> Option<String> {
+    use cybershield_common::sanitize::parse_http_authority;
+    if parse_http_authority(&cfg.ai.endpoint_url)? != parse_http_authority(target)? {
+        return None;
+    }
+    cfg.ai.encrypted_api_key_b64.clone()
+}
+
+// Serialize the read/modify/save cycle. A rejected write must not change the
+// running protection or make the UI report success.
+fn persist_change(
+    config: &RwLock<AppConfig>,
+    path: &Path,
+    edit: impl FnOnce(&mut AppConfig),
+) -> std::io::Result<()> {
+    let mut current = config.write().map_err(|_| std::io::Error::other("Configuration indisponible"))?;
+    let mut next = current.clone();
+    edit(&mut next);
+    next.save_atomic(path)?;
+    *current = next;
+    Ok(())
 }
 
 impl ServiceState {
@@ -559,7 +582,7 @@ impl ServiceState {
 
             // ---- Privileged commands ----
             IpcRequest::SetModuleEnabled { module, enabled } => {
-                if let Ok(mut cfg) = self.config.write() {
+                if let Err(err) = self.change_config(|cfg| {
                     match module {
                         ProtectionModule::Realtime => cfg.protection.realtime_enabled = enabled,
                         ProtectionModule::Behavior => cfg.protection.behavior_enabled = enabled,
@@ -568,8 +591,13 @@ impl ServiceState {
                     }
                     if enabled {
                         cfg.protection.paused_modules.retain(|m| *m != module);
+                        if cfg.protection.paused_modules.is_empty() {
+                            cfg.protection.pause_until = None;
+                            cfg.protection.pause_until_reboot = false;
+                        }
                     }
-                    let _ = cfg.save_atomic(&self.config_path);
+                }) {
+                    return err;
                 }
                 self.sync_protection_flags();
                 self.history.append(
@@ -597,7 +625,7 @@ impl ServiceState {
                     modules
                 };
 
-                if let Ok(mut cfg) = self.config.write() {
+                if let Err(err) = self.change_config(|cfg| {
                     cfg.protection.paused_modules = target_mods;
                     match duration {
                         PauseDuration::Minutes15 => {
@@ -613,7 +641,8 @@ impl ServiceState {
                             cfg.protection.pause_until_reboot = true;
                         }
                     }
-                    let _ = cfg.save_atomic(&self.config_path);
+                }) {
+                    return err;
                 }
                 self.sync_protection_flags();
                 self.history.append(
@@ -627,11 +656,12 @@ impl ServiceState {
                 }
             }
             IpcRequest::ResumeProtection => {
-                if let Ok(mut cfg) = self.config.write() {
+                if let Err(err) = self.change_config(|cfg| {
                     cfg.protection.pause_until = None;
                     cfg.protection.pause_until_reboot = false;
                     cfg.protection.paused_modules.clear();
-                    let _ = cfg.save_atomic(&self.config_path);
+                }) {
+                    return err;
                 }
                 self.sync_protection_flags();
                 self.history.append(
@@ -688,12 +718,7 @@ impl ServiceState {
                 new_api_key_plain,
                 clear_api_key,
             } => {
-                let existing_key = self
-                    .config
-                    .read()
-                    .ok()
-                    .and_then(|g| g.ai.encrypted_api_key_b64.clone());
-
+                let preserve_key = !clear_api_key && new_api_key_plain.as_ref().is_none_or(|s| s.trim().is_empty());
                 if clear_api_key {
                     config.ai.encrypted_api_key_b64 = None;
                 } else if let Some(plain) = new_api_key_plain.filter(|s| !s.trim().is_empty()) {
@@ -706,39 +731,32 @@ impl ServiceState {
                             };
                         }
                     }
-                } else {
-                    config.ai.encrypted_api_key_b64 = existing_key;
                 }
-
-                config.ai.has_api_key = config
-                    .ai
-                    .encrypted_api_key_b64
-                    .as_deref()
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false);
-
-                if let Err(e) = config.save_atomic(&self.config_path) {
-                    return IpcResponse::Error {
-                        code: "CONFIG_SAVE_FAILED".to_string(),
-                        message: e.to_string(),
-                    };
+                if let Err(err) = self.change_config(|current| {
+                    if preserve_key {
+                        config.ai.encrypted_api_key_b64 = matching_ai_key(current, &config.ai.endpoint_url);
+                    }
+                    config.ai.has_api_key = config.ai.encrypted_api_key_b64.as_deref().is_some_and(|s| !s.is_empty());
+                    *current = config;
+                }) {
+                    return err;
                 }
-
-                let sanitized = config.sanitized_for_ui();
-                if let Ok(mut g) = self.config.write() {
-                    *g = config;
-                }
+                let sanitized = self.config.read().map(|g| g.sanitized_for_ui()).unwrap_or_default();
                 self.sync_protection_flags();
                 IpcResponse::Ok {
                     data: IpcPayload::Config(sanitized),
                 }
             }
             IpcRequest::AddExclusion { exclusion } => {
-                self.modify_exclusions(|list| {
+                if let Err(err) = self.change_config(|cfg| {
+                    let list = &mut cfg.exclusions;
                     if !list.contains(&exclusion) {
                         list.push(exclusion);
                     }
-                });
+                }) {
+                    return err;
+                }
+                self.sync_protection_flags();
                 let sanitized = self
                     .config
                     .read()
@@ -749,9 +767,13 @@ impl ServiceState {
                 }
             }
             IpcRequest::RemoveExclusion { exclusion } => {
-                self.modify_exclusions(|list| {
+                if let Err(err) = self.change_config(|cfg| {
+                    let list = &mut cfg.exclusions;
                     list.retain(|e| e != &exclusion);
-                });
+                }) {
+                    return err;
+                }
+                self.sync_protection_flags();
                 let sanitized = self
                     .config
                     .read()
@@ -762,18 +784,20 @@ impl ServiceState {
                 }
             }
             IpcRequest::SetGameMode { enabled } => {
-                if let Ok(mut cfg) = self.config.write() {
+                if let Err(err) = self.change_config(|cfg| {
                     cfg.game_mode = enabled;
-                    let _ = cfg.save_atomic(&self.config_path);
+                }) {
+                    return err;
                 }
                 IpcResponse::Ok {
                     data: IpcPayload::Status(self.build_status(caller_is_admin)),
                 }
             }
             IpcRequest::UpdateSchedules { schedules } => {
-                if let Ok(mut cfg) = self.config.write() {
+                if let Err(err) = self.change_config(|cfg| {
                     cfg.schedules = schedules;
-                    let _ = cfg.save_atomic(&self.config_path);
+                }) {
+                    return err;
                 }
                 let sanitized = self
                     .config
@@ -846,20 +870,47 @@ impl ServiceState {
             return Some(k);
         }
         let cfg_guard = self.config.read().ok()?;
-        let saved_auth = cybershield_common::sanitize::parse_http_authority(&cfg_guard.ai.endpoint_url)?;
-        let target_auth = cybershield_common::sanitize::parse_http_authority(target_endpoint_url)?;
-        if saved_auth != target_auth {
-            return None;
-        }
-        let enc = cfg_guard.ai.encrypted_api_key_b64.clone()?;
+        let enc = matching_ai_key(&cfg_guard, target_endpoint_url)?;
         dpapi::unprotect_api_key_b64(&enc).ok()
     }
 
-    fn modify_exclusions<F: FnOnce(&mut Vec<ExclusionRule>)>(&self, f: F) {
-        if let Ok(mut cfg) = self.config.write() {
-            f(&mut cfg.exclusions);
-            let _ = cfg.save_atomic(&self.config_path);
+    fn change_config(&self, edit: impl FnOnce(&mut AppConfig)) -> Result<(), IpcResponse> {
+        persist_change(&self.config, &self.config_path, edit).map_err(|err| IpcResponse::Error {
+            code: "CONFIG_SAVE_FAILED".to_string(),
+            message: format!("Impossible d’enregistrer la configuration : {err}"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_ai_authority_discards_saved_key() {
+        let mut cfg = AppConfig::default();
+        cfg.ai.endpoint_url = "https://one.example/v1".into();
+        cfg.ai.encrypted_api_key_b64 = Some("placeholder".into());
+        assert!(matching_ai_key(&cfg, "https://one.example:443/v2").is_some());
+        for url in ["https://two.example/v1", "http://one.example/v1", "https://one.example:444/v1", "invalid"] {
+            assert!(matching_ai_key(&cfg, url).is_none());
         }
-        self.sync_protection_flags();
+    }
+
+    #[test]
+    fn failed_save_does_not_disable_protection() {
+        let cfg = RwLock::new(AppConfig::default());
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.json");
+        persist_change(&cfg, &path, |c| c.game_mode = true).unwrap();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(persist_change(&cfg, &path, |c| c.protection.realtime_enabled = false).is_err());
+        assert!(cfg.read().unwrap().protection.realtime_enabled);
+        let saved = AppConfig::load_or_default(&path);
+        assert!(saved.game_mode && saved.protection.realtime_enabled);
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

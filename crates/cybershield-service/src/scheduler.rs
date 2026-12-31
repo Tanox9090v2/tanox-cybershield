@@ -1,10 +1,30 @@
 use crate::state::ServiceState;
-use chrono::{Duration, Timelike, Utc};
-use cybershield_common::config::ScheduleFrequency;
+use chrono::{DateTime, Duration, Local, Timelike, Utc};
+use cybershield_common::config::{ScanSchedule, ScheduleFrequency};
 use cybershield_common::models::ScanStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+
+// The UI collects local wall-clock hours. Persist only last_run in UTC so
+// interval jobs remain independent of daylight-saving changes.
+fn schedule_due(schedule: &ScanSchedule, now: DateTime<Local>) -> bool {
+    if !schedule.enabled {
+        return false;
+    }
+    let period_days = match schedule.frequency {
+        ScheduleFrequency::Daily => 1,
+        ScheduleFrequency::Weekly => 7,
+        ScheduleFrequency::IntervalHours(hours) => {
+            let period = Duration::hours(hours.max(1) as i64);
+            return schedule.last_run.is_none_or(|last| now.with_timezone(&Utc) - last >= period);
+        }
+    };
+    now.hour() == schedule.hour as u32 && now.minute() == schedule.minute as u32
+        && schedule.last_run.is_none_or(|last| {
+            (now.date_naive() - last.with_timezone(&Local).date_naive()).num_days() >= period_days
+        })
+}
 
 pub fn start_scheduler(state: Arc<ServiceState>, running: Arc<AtomicBool>) {
     thread::Builder::new()
@@ -29,44 +49,13 @@ pub fn start_scheduler(state: Arc<ServiceState>, running: Arc<AtomicBool>) {
                     continue;
                 }
 
-                let now = Utc::now();
+                let now = Local::now();
                 let mut due_job = None;
 
                 if let Ok(mut cfg) = state.config.write() {
                     for sched in &mut cfg.schedules {
-                        if !sched.enabled {
-                            continue;
-                        }
-                        let is_due = match sched.frequency {
-                            ScheduleFrequency::Daily => {
-                                let time_match = now.hour() as u8 == sched.hour
-                                    && now.minute() as u8 == sched.minute;
-                                let not_ran_recently = sched
-                                    .last_run
-                                    .map(|lr| now - lr > Duration::hours(20))
-                                    .unwrap_or(true);
-                                time_match && not_ran_recently
-                            }
-                            ScheduleFrequency::Weekly => {
-                                let time_match = now.hour() as u8 == sched.hour
-                                    && now.minute() as u8 == sched.minute;
-                                let not_ran_recently = sched
-                                    .last_run
-                                    .map(|lr| now - lr > Duration::days(6))
-                                    .unwrap_or(true);
-                                time_match && not_ran_recently
-                            }
-                            ScheduleFrequency::IntervalHours(hours) => {
-                                let interval = Duration::hours(hours.max(1) as i64);
-                                sched
-                                    .last_run
-                                    .map(|lr| now - lr >= interval)
-                                    .unwrap_or(true)
-                            }
-                        };
-
-                        if is_due {
-                            sched.last_run = Some(now);
+                        if schedule_due(sched, now) {
+                            sched.last_run = Some(now.with_timezone(&Utc));
                             due_job = Some((sched.scan_type, sched.custom_targets.clone()));
                             let _ = cfg.save_atomic(&state.config_path);
                             break;
@@ -80,4 +69,31 @@ pub fn start_scheduler(state: Arc<ServiceState>, running: Arc<AtomicBool>) {
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use cybershield_common::config::AppConfig;
+
+    #[test]
+    fn runs_once_at_the_selected_local_time() {
+        let now = Local.with_ymd_and_hms(2026, 1, 21, 12, 0, 0).single().unwrap();
+        let mut schedule = AppConfig::default().schedules.remove(0);
+        schedule.hour = 12;
+        schedule.minute = 0;
+        assert!(!schedule_due(&schedule, now));
+        schedule.enabled = true;
+        assert!(schedule_due(&schedule, now));
+        assert!(!schedule_due(&schedule, now + Duration::minutes(1)));
+        schedule.last_run = Some(now.with_timezone(&Utc));
+        assert!(!schedule_due(&schedule, now + Duration::seconds(15)));
+        schedule.frequency = ScheduleFrequency::Weekly;
+        assert!(!schedule_due(&schedule, now + Duration::days(6)));
+        assert!(schedule_due(&schedule, now + Duration::days(7)));
+        schedule.frequency = ScheduleFrequency::IntervalHours(2);
+        assert!(!schedule_due(&schedule, now + Duration::minutes(119)));
+        assert!(schedule_due(&schedule, now + Duration::hours(2)));
+    }
 }

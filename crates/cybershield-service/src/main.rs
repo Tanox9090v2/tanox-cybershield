@@ -299,79 +299,160 @@ mod win_service {
             controls_accepted: ServiceControlAccept::empty(),
             exit_code: ServiceExitCode::Win32(0),
             checkpoint: 1,
-            wait_hint: Duration::from_secs(10),
+            wait_hint: Duration::from_secs(30),
             process_id: None,
         })?;
 
-        let data_dir = default_data_dir();
-        lock_down_service_data_dir(&data_dir);
+        let result = (|| -> Result<()> {
+            let data_dir = default_data_dir();
+            lock_down_service_data_dir(&data_dir)?;
 
-        let opts = ServiceOptions {
-            data_dir,
-            rules_dir: default_rules_dir(),
-            pipe_name: pipe_name.clone(),
-            running_as_service: true,
-            enforce_admin: true,
-            // Bind DPAPI strictly to NT AUTHORITY\SYSTEM (service account) so standard users cannot decrypt secrets!
-            dpapi_scope: DpapiScope::CurrentUser,
-            watch_defaults: true,
-            extra_watch_dirs: Vec::new(),
-        };
+            let opts = ServiceOptions {
+                data_dir,
+                rules_dir: default_rules_dir(),
+                pipe_name: pipe_name.clone(),
+                running_as_service: true,
+                enforce_admin: true,
+                // Bind DPAPI strictly to NT AUTHORITY\SYSTEM (service account) so standard users cannot decrypt secrets!
+                dpapi_scope: DpapiScope::CurrentUser,
+                watch_defaults: true,
+                extra_watch_dirs: Vec::new(),
+            };
 
-        let state = ServiceState::initialize(&opts)?;
-        scheduler::start_scheduler(Arc::clone(&state), Arc::clone(&running));
+            let state = ServiceState::initialize(&opts)?;
+            scheduler::start_scheduler(Arc::clone(&state), Arc::clone(&running));
 
-        status_handle.set_service_status(WinSvcStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: WinSvcState::Running,
-            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::default(),
-            process_id: None,
-        })?;
+            let result = pipe_server::run_with_ready(pipe_name, Arc::clone(&state), Arc::clone(&running), || {
+                status_handle.set_service_status(WinSvcStatus {
+                    service_type: ServiceType::OWN_PROCESS,
+                    current_state: WinSvcState::Running,
+                    controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                    exit_code: ServiceExitCode::Win32(0),
+                    checkpoint: 0,
+                    wait_hint: Duration::default(),
+                    process_id: None,
+                })?;
 
-        let _ = pipe_server::run_pipe_server(pipe_name, Arc::clone(&state), Arc::clone(&running));
+                Ok(())
+            });
+            running.store(false, Ordering::SeqCst);
+            let _ = status_handle.set_service_status(WinSvcStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: WinSvcState::StopPending,
+                controls_accepted: ServiceControlAccept::empty(),
+                exit_code: ServiceExitCode::Win32(0),
+                checkpoint: 1,
+                wait_hint: Duration::from_secs(5),
+                process_id: None,
+            });
 
-        status_handle.set_service_status(WinSvcStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: WinSvcState::StopPending,
-            controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 1,
-            wait_hint: Duration::from_secs(5),
-            process_id: None,
-        })?;
+            state.shutdown();
 
-        state.shutdown();
+            result
+        })();
 
         status_handle.set_service_status(WinSvcStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: WinSvcState::Stopped,
             controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(0),
+            exit_code: if result.is_ok() { ServiceExitCode::Win32(0) } else { ServiceExitCode::ServiceSpecific(1) },
             checkpoint: 0,
             wait_hint: Duration::default(),
             process_id: None,
         })?;
 
-        Ok(())
+        result
     }
 
-    /// Locks down `C:\ProgramData\TanoxCyberShield` so only SYSTEM (*S-1-5-18) and
-    /// Builtin Administrators (*S-1-5-32-544) can read or write vault keys and config.
-    fn lock_down_service_data_dir(data_dir: &std::path::Path) {
-        let _ = std::fs::create_dir_all(data_dir);
-        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-        let icacls = PathBuf::from(sys_root).join("System32").join("icacls.exe");
-        let _ = std::process::Command::new(icacls)
-            .arg(data_dir)
-            .args([
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-            ])
-            .output();
+    fn lock_down_service_data_dir(data_dir: &std::path::Path) -> Result<()> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        };
+        use windows_sys::Win32::Security::{
+            GetSecurityDescriptorDacl, IsWellKnownSid, WinBuiltinAdministratorsSid,
+            WinLocalSystemSid, OWNER_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        let sddl: Vec<_> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0".encode_utf16().collect();
+        let mut sd = null_mut();
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        struct LocalDescriptor(*mut std::ffi::c_void);
+        impl Drop for LocalDescriptor {
+            fn drop(&mut self) { unsafe { LocalFree(self.0); } }
+        }
+        let _owned_sd = LocalDescriptor(sd);
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let wide: Vec<_> = data_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Install the restrictive DACL at creation, with no permissive window.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) } != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+            return Err(err.into());
+        }
+
+        let dir = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(data_dir)?;
+        let meta = dir.metadata()?;
+        anyhow::ensure!(meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Répertoire de données non fiable");
+
+        // ProgramData allows ordinary users to create directories. Never adopt a
+        // pre-created user-owned config, and set the exact ACL via the same handle.
+        let mut owner = null_mut();
+        let mut old_sd = null_mut();
+        let h = dir.as_raw_handle();
+        unsafe {
+            let code = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                &mut owner, null_mut(), null_mut(), null_mut(), &mut old_sd);
+            if code != 0 {
+                return Err(std::io::Error::from_raw_os_error(code as i32).into());
+            }
+            let trusted = !owner.is_null() && (IsWellKnownSid(owner, WinLocalSystemSid) != 0 ||
+                IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0);
+            LocalFree(old_sd);
+            anyhow::ensure!(trusted, "Propriétaire du répertoire de données non fiable");
+        }
+
+        unsafe {
+            let mut acl = null_mut();
+            let (mut present, mut defaulted) = (0,0);
+            if GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) == 0 || present == 0 || acl.is_null() {
+                anyhow::bail!("ACL du répertoire de données indisponible");
+            }
+            let code = SetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(), null_mut(), acl, null_mut());
+            if code != 0 {
+                return Err(std::io::Error::from_raw_os_error(code as i32).into());
+            }
+        }
+        Ok(())
     }
 }
