@@ -36,7 +36,7 @@ pub struct QuarantineWal {
 pub struct QuarantineVault {
     vault_dir: PathBuf,
     master_key: [u8; 32],
-    lock: Mutex<()>,
+    lock: Mutex<Vec<(PathBuf, String, std::time::Instant)>>,
 }
 
 impl QuarantineVault {
@@ -51,7 +51,7 @@ impl QuarantineVault {
         let vault = Self {
             vault_dir,
             master_key,
-            lock: Mutex::new(()),
+            lock: Mutex::new(Vec::new()),
         };
         vault.recover_wal()?;
         Ok(vault)
@@ -170,7 +170,18 @@ impl QuarantineVault {
         severity: Severity,
         reason: &str,
     ) -> Result<QuarantineEntry> {
-        let _guard = self.lock.lock().map_err(|_| anyhow!("Verrou quarantaine corrompu"))?;
+        self.quarantine_matching(source_path, threat_name, severity, reason, None)
+    }
+
+    pub(crate) fn quarantine_matching(
+        &self,
+        source_path: &Path,
+        threat_name: &str,
+        severity: Severity,
+        reason: &str,
+        detected_sha: Option<&str>,
+    ) -> Result<QuarantineEntry> {
+        let mut restored = self.lock.lock().map_err(|_| anyhow!("Verrou quarantaine corrompu"))?;
 
         let ext_src = to_extended_length_path(source_path);
         if !ext_src.exists() {
@@ -214,6 +225,14 @@ impl QuarantineVault {
             buf
         };
         let sha256 = sha256_bytes(&plain);
+        if let Some(expected) = detected_sha {
+            anyhow::ensure!(expected.eq_ignore_ascii_case(&sha256), "File changed since detection");
+            restored.retain(|(_, _, t)| t.elapsed().as_secs() < 5);
+            // Suppress only the exact bytes just restored by an administrator.
+            if restored.iter().any(|(path, digest, _)| path == source_path && digest == &sha256) {
+                bail!("Recently restored file");
+            }
+        }
         let original_size = plain.len() as u64;
         let encrypted = encrypt_blob(&self.master_key, &plain)?;
 
@@ -307,7 +326,7 @@ impl QuarantineVault {
     /// 2) AES-256-GCM decryption succeeds
     /// 3) Decrypted payload SHA-256 matches the recorded digest exactly.
     pub fn restore(&self, id: &str) -> Result<QuarantineEntry> {
-        let _guard = self.lock.lock().map_err(|_| anyhow!("Verrou quarantaine corrompu"))?;
+        let mut restored = self.lock.lock().map_err(|_| anyhow!("Verrou quarantaine corrompu"))?;
         let mut index = self.read_index_unlocked()?;
         let pos = index
             .iter()
@@ -347,13 +366,30 @@ impl QuarantineVault {
             .ok_or_else(|| anyhow!("Dossier parent introuvable pour {}", target.display()))?;
         let restore_tmp = parent_dir.join(format!(".tanox_restore_{}.tmp", Uuid::new_v4()));
         write_new_and_sync(&restore_tmp, &plain)?;
-        if let Err(e) = atomic_replace_file(&restore_tmp, &ext_target) {
+        // Publish without replacing a new file created since quarantine.
+        #[cfg(windows)]
+        let published = {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+            let from: Vec<_> = restore_tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let to: Vec<_> = ext_target.as_os_str().encode_wide().chain(Some(0)).collect();
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        #[cfg(not(windows))]
+        let published = fs::hard_link(&restore_tmp, &ext_target).and_then(|_| fs::remove_file(&restore_tmp));
+        if let Err(e) = published {
             let _ = fs::remove_file(&restore_tmp);
             return Err(e).with_context(|| {
                 format!("Échec de la restauration finale vers {}", target.display())
             });
         }
 
+        restored.retain(|(_, _, t)| t.elapsed().as_secs() < 5);
+        restored.push((target, actual_sha, std::time::Instant::now()));
         index.remove(pos);
         self.write_index_atomic_unlocked(&index)?;
         let _ = fs::remove_file(&vault_path);

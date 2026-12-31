@@ -562,6 +562,8 @@ def run_all_tests() -> dict:
         rt_payload = b"TANOX-SYNTHETIC-RANSOM-SIM-002"
         rt_sha = hashlib.sha256(rt_payload).hexdigest()
         rt_file = watch_dir / "realtime_dropped.bin"
+        rt_file.write_bytes(b"partial")
+        time.sleep(0.18)
         rt_file.write_bytes(rt_payload)
 
         rt_detected_entry = None
@@ -593,6 +595,15 @@ def run_all_tests() -> dict:
             "vault_no_plaintext": vault_encrypted_ok,
             "entry_id": rt_detected_entry["id"] if rt_detected_entry else None,
         }
+
+        if rt_detected_entry:
+            time.sleep(1)
+            restored = svc.client.request({"cmd": "restore_quarantine", "args": {"id": rt_detected_entry["id"]}})
+            time.sleep(1)
+            kept = restored["status"] == "ok" and rt_file.exists() and rt_file.read_bytes() == rt_payload
+            t2_res["checks"]["restore_in_watched_folder"] = kept
+            if not kept:
+                t2_res["status"] = "FAIL"
 
         # Quarantine roundtrip on non-watched file (with XSS marker in threat_name for ExportReport check!)
         q_target = samples_dir / "quarantine_roundtrip.bin"

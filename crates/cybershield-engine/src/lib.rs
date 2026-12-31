@@ -204,6 +204,13 @@ mod tests {
             "vault file must be AES-256-GCM encrypted, never plaintext"
         );
 
+        // An unrelated file can appear at the original location during quarantine.
+        std::fs::write(&sample_path, b"new data").unwrap();
+        assert!(vault.restore(&entry.id).is_err());
+        assert_eq!(std::fs::read(&sample_path).unwrap(), b"new data");
+        assert_eq!(vault.count(), 1);
+        std::fs::remove_file(&sample_path).unwrap();
+
         // 2. Restore exact bytes
         vault.restore(&entry.id).unwrap();
         assert!(sample_path.exists(), "restored file must exist at original path");

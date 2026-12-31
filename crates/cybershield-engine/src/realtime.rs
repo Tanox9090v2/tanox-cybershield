@@ -5,12 +5,12 @@ use chrono::Utc;
 use cybershield_common::config::ExclusionRule;
 use cybershield_common::models::{BehaviorAlert, BehaviorCategory, Severity, ThreatDetection};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use uuid::Uuid;
 
 pub type RealtimeThreatCallback = Arc<dyn Fn(ThreatDetection) + Send + Sync>;
@@ -125,7 +125,7 @@ impl RealtimeGuard {
                     }
                 }
 
-                let mut recent_scans: HashMap<String, Instant> = HashMap::new();
+
 
                 while running.load(Ordering::SeqCst) {
                     let event = match rx.recv_timeout(Duration::from_millis(500)) {
@@ -161,27 +161,19 @@ impl RealtimeGuard {
                             continue;
                         }
 
-                        let now = Instant::now();
-                        if let Some(prev) = recent_scans.get(&lower) {
-                            if now.duration_since(*prev) < Duration::from_millis(800) {
-                                continue;
-                            }
-                        }
-                        recent_scans.insert(lower, now);
-                        if recent_scans.len() > 2000 {
-                            recent_scans.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
-                        }
-
+                        // A create event often precedes the final write. Never suppress
+                        // the second event solely because it has the same path.
                         let excl_snap = exclusions.lock().map(|g| g.clone()).unwrap_or_default();
                         if let Ok(Some(mut det)) = scanner.scan_file(&path, &excl_snap, None) {
                             // Never auto-delete! Only move to AES-256-GCM encrypted quarantine if enabled.
                             if auto_q.load(Ordering::SeqCst) {
                                 if quarantine
-                                    .quarantine_file(
+                                    .quarantine_matching(
                                         &path,
                                         &det.threat_name,
                                         det.severity,
                                         &det.reason,
+                                        Some(&det.sha256),
                                     )
                                     .is_ok()
                                 {
