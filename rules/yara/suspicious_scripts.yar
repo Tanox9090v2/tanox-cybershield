@@ -26,6 +26,8 @@ rule Script_PowerShell_Encoded_Hidden_Download
         $bypass = "-ExecutionPolicy Bypass" ascii wide nocase
     condition:
         not (uint16(0) == 0x5A4D) and
+        not (uint32(0) == 0x464C457F) and
+        not (uint32(0) == 0xFEEDFACE or uint32(0) == 0xCEFAEDFE or uint32(0) == 0xFEEDFACF or uint32(0) == 0xCFFAEDFE) and
         filesize < 2MB and
         any of ($ps*) and
         (
@@ -58,6 +60,8 @@ rule Script_Certutil_Download_And_Execute
         $run4 = ".exe" ascii wide nocase
     condition:
         not (uint16(0) == 0x5A4D) and
+        not (uint32(0) == 0x464C457F) and
+        not (uint32(0) == 0xFEEDFACE or uint32(0) == 0xCEFAEDFE or uint32(0) == 0xFEEDFACF or uint32(0) == 0xCFFAEDFE) and
         filesize < 1MB and
         $cert and
         (
@@ -88,6 +92,8 @@ rule Script_Mshta_Suspicious_Dropper
         $shell5 = "eval(" ascii wide nocase
     condition:
         not (uint16(0) == 0x5A4D) and
+        not (uint32(0) == 0x464C457F) and
+        not (uint32(0) == 0xFEEDFACE or uint32(0) == 0xCEFAEDFE or uint32(0) == 0xFEEDFACF or uint32(0) == 0xCFFAEDFE) and
         filesize < 1MB and
         $mshta and
         any of ($proto*) and
@@ -113,6 +119,8 @@ rule Script_Bitsadmin_Transfer_And_Run
         $exec4 = "rundll32" ascii wide nocase
     condition:
         not (uint16(0) == 0x5A4D) and
+        not (uint32(0) == 0x464C457F) and
+        not (uint32(0) == 0xFEEDFACE or uint32(0) == 0xCEFAEDFE or uint32(0) == 0xFEEDFACF or uint32(0) == 0xCFFAEDFE) and
         filesize < 1MB and
         $bits and $tr and any of ($http*) and any of ($exec*)
 }

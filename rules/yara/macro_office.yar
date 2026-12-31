@@ -23,8 +23,11 @@ rule Office_Macro_AutoExec_Shell_Dropper
         $act6 = "cmd.exe" ascii wide nocase
         $act7 = "CreateObject" ascii wide nocase
     condition:
+        not (uint16(0) == 0x5A4D) and
+        not (uint32(0) == 0x464C457F) and
+        not (uint32(0) == 0xFEEDFACE or uint32(0) == 0xCEFAEDFE or uint32(0) == 0xFEEDFACF or uint32(0) == 0xCFFAEDFE) and
         filesize < 25MB and
-        ($ole at 0 or $vba or $vba_hdr) and
+        ($ole at 0 or (uint16(0) == 0x4B50 and $vba) or $vba_hdr) and
         any of ($auto*) and
         2 of ($act*)
 }

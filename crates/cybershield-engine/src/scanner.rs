@@ -138,8 +138,13 @@ impl ScannerEngine {
         // 2. PE Analysis (also evaluates Authenticode trust for 0 false positives)
         let pe_res = analyze_pe(data, virtual_name, file_path_on_disk);
 
-        // 3. YARA-X rules scan
-        let yara_matches = self.yara.scan_bytes(data);
+        // 3. YARA-X rules scan (skip YARA rule definition files so rules never self-match,
+        // even inside portable .zip archives; SHA-256 & PE checks above still ran on them)
+        let yara_matches = if is_yara_rule_source(virtual_name, data) {
+            Vec::new()
+        } else {
+            self.yara.scan_bytes(data)
+        };
         if !yara_matches.is_empty() {
             // If file is validly Authenticode-signed, only flag Critical YARA rules or explicit EICAR
             let relevant: Vec<_> = yara_matches
@@ -257,7 +262,7 @@ impl ScannerEngine {
         exclusions: &[ExclusionRule],
         clamav: Option<&ClamAvConfig>,
     ) -> std::io::Result<Option<ThreatDetection>> {
-        if is_excluded_path_or_ext(path, exclusions) {
+        if is_internal_cybershield_data_file(path) || is_excluded_path_or_ext(path, exclusions) {
             return Ok(None);
         }
         if is_reparse_point(path) {
@@ -719,4 +724,66 @@ pub fn list_removable_drives() -> Vec<PathBuf> {
 #[cfg(not(windows))]
 pub fn list_fixed_drives() -> Vec<PathBuf> {
     vec![PathBuf::from("/")]
+}
+
+/// Returns `true` only for Tanox CyberShield's own internal YARA rule files and encrypted
+/// quarantine vault files so a full-disk scan never triggers on its own signature database
+/// or quarantined artifacts. Ordinary executables in the install directory are still scanned
+/// normally (and must never false-positive).
+fn is_internal_cybershield_data_file(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+
+    // Never scan our own encrypted quarantine vault or internal signature stores
+    if norm.contains("\\tanoxcybershield\\quarantine\\")
+        || norm.contains("\\tanox-cybershield\\quarantine\\")
+        || norm.contains("\\tanoxcybershield\\signatures\\")
+        || norm.contains("\\tanox-cybershield\\signatures\\")
+    {
+        return true;
+    }
+
+    // Never scan our own bundled `.yar`/`.yara` rule files shipped next to the running binary
+    let is_yar = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("yar") || e.eq_ignore_ascii_case("yara"))
+        .unwrap_or(false);
+    if is_yar {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let rules_prefix = dir
+                    .join("rules")
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase();
+                if norm.starts_with(&rules_prefix) {
+                    return true;
+                }
+            }
+        }
+        if norm.contains("\\tanox cybershield\\rules\\yara\\")
+            || norm.contains("\\tanox-cybershield\\rules\\yara\\")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` if `virtual_name` has a `.yar`/`.yara` extension and `data` is a UTF-8
+/// YARA rule definition (`rule ` + `condition:`), preventing YARA rules from matching themselves
+/// (including inside portable `.zip` distributions).
+fn is_yara_rule_source(virtual_name: &str, data: &[u8]) -> bool {
+    let lower = virtual_name.to_ascii_lowercase();
+    if !(lower.ends_with(".yar") || lower.ends_with(".yara")) {
+        return false;
+    }
+    if data.len() > 2 * 1024 * 1024 {
+        return false;
+    }
+    match std::str::from_utf8(data) {
+        Ok(text) => text.contains("rule ") && text.contains("condition:"),
+        Err(_) => false,
+    }
 }

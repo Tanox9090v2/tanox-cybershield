@@ -14,6 +14,9 @@ rule Ransomware_ShadowCopy_Wipe_Commands
         $bcd1 = "bcdedit /set {default} recoveryenabled no" ascii wide nocase
         $bcd2 = "bcdedit /set {default} bootstatuspolicy ignoreallfailures" ascii wide nocase
     condition:
+        not (uint16(0) == 0x5A4D) and
+        not (uint32(0) == 0x464C457F) and
+        not (uint32(0) == 0xFEEDFACE or uint32(0) == 0xCEFAEDFE or uint32(0) == 0xFEEDFACF or uint32(0) == 0xCFFAEDFE) and
         filesize < 10MB and
         2 of ($vss1, $vss2, $wmic, $wb, $bcd1, $bcd2)
 }

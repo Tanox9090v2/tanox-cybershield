@@ -274,6 +274,39 @@ mod tests {
     }
 
     #[test]
+    fn yara_macro_rule_ignores_pe_elf_macho_binaries_and_detects_real_ole_macro() {
+        let rules = workspace_rules_dir();
+        let yara = YaraEngine::load_from_dir(&rules.join("yara")).unwrap();
+
+        // Simulate our own compiled service binary (MZ / ELF / Mach-O) containing macro detector strings
+        let strings = b"vbaProject.bin Attribute VB_Name AutoOpen Document_Open WScript.Shell powershell cmd.exe CreateObject";
+        for (label, magic) in [
+            ("PE", b"MZ\x90\x00".as_slice()),
+            ("ELF", b"\x7fELF".as_slice()),
+            ("MachO64", b"\xcf\xfa\xed\xfe".as_slice()),
+        ] {
+            let mut bin = Vec::from(magic);
+            bin.extend_from_slice(strings);
+            let hits = yara.scan_bytes(&bin);
+            assert!(
+                hits.is_empty(),
+                "{} binary must not trigger YARA macro/script rules, got: {:?}",
+                label,
+                hits
+            );
+        }
+
+        // Real OLE2 Office document header with auto-exec macro + shell dropper MUST still be detected
+        let mut ole_doc = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        ole_doc.extend_from_slice(b"Sub AutoOpen()\nCreateObject(\"WScript.Shell\").Run \"powershell -enc AAAA\"\nEnd Sub");
+        let ole_hits = yara.scan_bytes(&ole_doc);
+        assert!(
+            ole_hits.iter().any(|m| m.rule_name == "Office_Macro_AutoExec_Shell_Dropper"),
+            "OLE2 Office macro dropper must still be detected"
+        );
+    }
+
+    #[test]
     fn updater_rejects_corrupt_staging_and_supports_full_rollback() {
         let temp_root = std::env::temp_dir().join(format!("tanox_updtest_{}", Uuid::new_v4()));
         let data_dir = temp_root.join("data");
