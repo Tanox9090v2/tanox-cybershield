@@ -22,7 +22,7 @@ image.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation", "Win32_System_Services"] }
 tray-icon.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]

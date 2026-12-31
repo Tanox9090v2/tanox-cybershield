@@ -3,6 +3,9 @@ use cybershield_common::models::ThreatDetection;
 #[cfg(windows)]
 #[path = "elevation.rs"]
 mod elevation;
+#[cfg(windows)]
+#[path = "service_identity.rs"]
+mod service_identity;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -219,6 +222,13 @@ pub fn send_request_sync(pipe_name: &str, req: &IpcRequest) -> Result<IpcRespons
     }
 
     let mut pipe_file = unsafe { File::from_raw_handle(handle as _) };
+    // Never send even the first frame to a process merely claiming the service pipe.
+    // The test/foreground modes use explicitly named, non-production channels.
+    if pipe_name.eq_ignore_ascii_case(cybershield_common::DEFAULT_PIPE_NAME) {
+        service_identity::verify(&pipe_file, cybershield_common::SERVICE_NAME).map_err(|err| {
+            IpcClientError::Io(format!("Impossible d’authentifier le service Windows · {err}"))
+        })?;
+    }
     write_frame(&mut pipe_file, req).map_err(|e| IpcClientError::Io(e.to_string()))?;
     let resp: IpcResponse =
         read_frame(&mut pipe_file).map_err(|e| IpcClientError::Io(e.to_string()))?;

@@ -280,4 +280,18 @@ mod tests {
         );
         assert!(child.wait().unwrap().success());
     }
+
+    #[test]
+    fn a_real_pipe_from_the_wrong_process_is_rejected_before_sending() {
+        let (server, nonce) = create_bridge().unwrap();
+        use windows_sys::Win32::{Foundation::GENERIC_READ, Storage::FileSystem::FILE_WRITE_DATA};
+        let client = OpenOptions::new()
+            .access_mode(GENERIC_READ | FILE_WRITE_DATA)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(pipe_name(&nonce).unwrap())
+            .unwrap();
+        accept_helper(&server, std::process::id()).unwrap();
+        let err = super::super::service_identity::verify(&client, "RpcSs").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
 }
