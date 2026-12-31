@@ -106,7 +106,11 @@ impl QuarantineVault {
 
         match wal.state {
             WalState::Staged => {
-                if orig_path.exists() {
+                let intact = !is_reparse_point(&orig_path)
+                    && fs::metadata(&orig_path).is_ok_and(|m| m.is_file() && m.len() == wal.entry.original_size)
+                    && crate::hash_db::sha256_file(&orig_path)
+                        .is_ok_and(|(digest, _)| digest == wal.entry.sha256);
+                if intact {
                     // Original file is intact! Roll back partial staging cleanly (including uncommitted index entry).
                     let _ = fs::remove_file(&tmp_vault_path);
                     let had_entry = index.iter().any(|e| e.id == wal.entry.id);
@@ -212,11 +216,23 @@ impl QuarantineVault {
         }
 
         // Phase 1: Read plaintext (bounded), compute SHA-256, encrypt AES-256-GCM, write .vault.tmp + sync_all
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                DELETE, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            options.access_mode(FILE_GENERIC_READ | DELETE)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let source = options.open(&ext_src)?;
+        anyhow::ensure!(source.metadata()?.is_file(), "Expected an ordinary file");
         let plain = {
             use std::io::Read;
-            let f = fs::File::open(&ext_src).with_context(|| {
-                format!("Lecture impossible avant quarantaine : {}", source_path.display())
-            })?;
+            let f = &source;
             let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
             f.take(MAX_QUARANTINE_FILE_BYTES + 1).read_to_end(&mut buf)?;
             if buf.len() as u64 > MAX_QUARANTINE_FILE_BYTES {
@@ -286,7 +302,23 @@ impl QuarantineVault {
         self.write_index_atomic_unlocked(&index)?;
 
         // Phase 4: Only NOW remove the original file from disk
-        if let Err(err) = fs::remove_file(&ext_src) {
+        #[cfg(windows)]
+        let removal = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                SetFileInformationByHandle, FileDispositionInfo, FILE_DISPOSITION_INFO,
+            };
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            let ok = unsafe {
+                SetFileInformationByHandle(source.as_raw_handle(), FileDispositionInfo,
+                    std::ptr::from_ref(&disposition).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32)
+            };
+            if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+        };
+        #[cfg(not(windows))]
+        let removal = fs::remove_file(&ext_src);
+        drop(source);
+        if let Err(err) = removal {
             // Rollback cleanly so we never leave orphan state if original could not be removed
             index.retain(|e| e.id != id);
             let _ = self.write_index_atomic_unlocked(&index);

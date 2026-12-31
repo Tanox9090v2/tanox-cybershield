@@ -259,6 +259,17 @@ mod tests {
         vault_recovered.restore(&staged_b.id).unwrap();
         assert_eq!(std::fs::read(&crash_b_path).unwrap(), crash_b_bytes);
 
+        // A new file at the old path does not prove that the original survived.
+        let staged_c = vault_recovered.simulate_staged_crash_for_test(&crash_b_path, true).unwrap();
+        std::fs::write(&crash_b_path, b"replacement").unwrap();
+        let recovered = QuarantineVault::open(&data_dir, DpapiScope::CurrentUser).unwrap();
+        assert_eq!(recovered.count(), 1);
+        assert!(recovered.restore(&staged_c.id).is_err());
+        assert_eq!(std::fs::read(&crash_b_path).unwrap(), b"replacement");
+        std::fs::remove_file(&crash_b_path).unwrap();
+        recovered.restore(&staged_c.id).unwrap();
+        assert_eq!(std::fs::read(&crash_b_path).unwrap(), crash_b_bytes);
+
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
