@@ -311,6 +311,15 @@ impl CyberShieldApp {
                                 false,
                             );
                         }
+                        RequestTag::CheckAppUpdate | RequestTag::DownloadAppUpdate => {
+                            self.state.app_update_busy = false;
+                            self.state.add_toast(
+                                "Mise à jour logicielle",
+                                err.to_string(),
+                                ToastLevel::Error,
+                                false,
+                            );
+                        }
                         _ => {
                             self.state.add_toast(
                                 "Communication service",
@@ -348,6 +357,7 @@ impl CyberShieldApp {
                     if is_admin_required_error(&resp) {
                         self.state.signature_busy = false;
                         self.state.ai_busy = false;
+                        self.state.app_update_busy = false;
                         if self.pending_elevated_result.is_some() || self.state.active_modal.is_some() {
                             self.state.add_toast("Action en attente", "Terminez la confirmation en cours puis réessayez.", ToastLevel::Warning, true);
                             continue;
@@ -910,19 +920,41 @@ impl CyberShieldApp {
                 UiAction::LaunchDownloadedInstaller(path) => {
                     #[cfg(windows)]
                     {
-                        match std::process::Command::new(&path).spawn() {
-                            Ok(_) => self.state.add_toast(
-                                "Installation lancée",
-                                "L'installeur vérifié a été lancé.",
-                                ToastLevel::Info,
-                                false,
-                            ),
-                            Err(e) => self.state.add_toast(
-                                "Erreur lancement installeur",
-                                format!("Impossible de lancer {} : {}", path, e),
+                        let expected = self
+                            .state
+                            .app_update_info
+                            .as_ref()
+                            .and_then(|u| u.expected_sha256.as_deref());
+                        let verified = expected.and_then(|exp| {
+                            use sha2::Digest;
+                            let mut file = std::fs::File::open(&path).ok()?;
+                            let mut hasher = sha2::Sha256::new();
+                            std::io::copy(&mut file, &mut hasher).ok()?;
+                            let actual = hex::encode(hasher.finalize());
+                            Some(actual.eq_ignore_ascii_case(exp))
+                        });
+                        if verified != Some(true) {
+                            self.state.add_toast(
+                                "Vérification SHA-256 échouée",
+                                "L'empreinte de l'installeur ne correspond plus au SHA-256 attendu. Lancement bloqué.",
                                 ToastLevel::Error,
                                 true,
-                            ),
+                            );
+                        } else {
+                            match std::process::Command::new(&path).spawn() {
+                                Ok(_) => self.state.add_toast(
+                                    "Installation lancée",
+                                    "L'installeur vérifié (SHA-256) a été lancé.",
+                                    ToastLevel::Info,
+                                    false,
+                                ),
+                                Err(e) => self.state.add_toast(
+                                    "Erreur lancement installeur",
+                                    format!("Impossible de lancer {} : {}", path, e),
+                                    ToastLevel::Error,
+                                    true,
+                                ),
+                            }
                         }
                     }
                     #[cfg(not(windows))]

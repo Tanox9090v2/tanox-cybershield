@@ -284,9 +284,16 @@ impl ServiceState {
         if let Ok(mut guard) = self.app_update.write() {
             if let Some(prev) = guard.as_ref() {
                 if prev.latest_version == info.latest_version {
-                    if let Some(path) = prev.downloaded_installer_path.as_ref() {
-                        if Path::new(path).is_file() {
-                            info.downloaded_installer_path = Some(path.clone());
+                    if let (Some(path), Some(expected)) = (
+                        prev.downloaded_installer_path.as_ref(),
+                        info.expected_sha256.as_deref(),
+                    ) {
+                        if let Ok((actual, _)) =
+                            cybershield_engine::hash_db::sha256_file(Path::new(path))
+                        {
+                            if actual.eq_ignore_ascii_case(expected) {
+                                info.downloaded_installer_path = Some(path.clone());
+                            }
                         }
                     }
                 }
@@ -913,7 +920,7 @@ impl ServiceState {
                     };
                 }
 
-                let dest_dir = std::env::temp_dir().join("tanox-cybershield-updates");
+                let dest_dir = self.data_dir.join("updates");
                 match app_updater::download_and_verify_update(&info, &dest_dir) {
                     Ok(local_path) => {
                         let path_str = local_path.to_string_lossy().to_string();

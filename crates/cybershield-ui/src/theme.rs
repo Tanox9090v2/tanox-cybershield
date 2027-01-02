@@ -230,9 +230,10 @@ pub fn secondary_button(text: &str) -> egui::Button<'_> {
 /// Sleek iOS / Windows 11 style pill toggle switch mutating `on` directly.
 pub fn modern_toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let enabled = ui.is_enabled();
-    let resp = toggle_switch(ui, *on, SUCCESS_GREEN, enabled);
+    let mut resp = toggle_switch(ui, *on, SUCCESS_GREEN, enabled);
     if enabled && resp.clicked() {
         *on = !*on;
+        resp.mark_changed();
     }
     resp
 }
