@@ -2,9 +2,10 @@ use crate::ipc_client::RequestTag;
 use cybershield_common::config::{AiConfig, AppConfig, ExclusionRule, ScanSchedule};
 use cybershield_common::ipc::IpcRequest;
 use cybershield_common::models::{
-    AiExplanation, AiPayloadPreview, AiProvider, AiTestResult, BehaviorAlert, BehaviorCategory,
-    DetectedAiServer, HistoryEvent, PauseDuration, ProtectionModule, QuarantineEntry, ReportFormat,
-    ScanProgress, ScanType, ServiceStatus, Severity, ThreatDetection,
+    AiExplanation, AiPayloadPreview, AiProvider, AiTestResult, AppUpdateInfo, BehaviorAlert,
+    BehaviorCategory, DetectedAiServer, HistoryEvent, PauseDuration, ProtectionModule,
+    QuarantineEntry, ReportFormat, ScanProgress, ScanType, ServiceStatus, Severity,
+    ThreatDetection,
 };
 use std::time::Instant;
 
@@ -176,6 +177,14 @@ pub enum UiAction {
     RequestAiExplanation(ThreatDetection),
     UpdateSignaturesNow,
     RollbackSignatures,
+    CheckAppUpdate,
+    DownloadAppUpdate,
+    LaunchDownloadedInstaller(String),
+    SaveAutoUpdateConfig {
+        auto_signatures: bool,
+        auto_app: bool,
+        interval_hours: u32,
+    },
     SaveClamAvConfig,
     ShowToast {
         title: String,
@@ -229,9 +238,11 @@ pub struct AppState {
     pub ai_busy: bool,
     pub ai_config_dirty: bool,
 
-    // Settings / signatures / ClamAV
+    // Settings / signatures / ClamAV / App auto-updater
     pub signature_busy: bool,
     pub signature_feedback: Option<String>,
+    pub app_update_busy: bool,
+    pub app_update_info: Option<AppUpdateInfo>,
     pub clamav_binary_draft: String,
     pub clamav_enabled_draft: bool,
 
@@ -283,6 +294,8 @@ impl AppState {
             ai_config_dirty: false,
             signature_busy: false,
             signature_feedback: None,
+            app_update_busy: false,
+            app_update_info: None,
             clamav_binary_draft: String::new(),
             clamav_enabled_draft: false,
             active_modal: None,

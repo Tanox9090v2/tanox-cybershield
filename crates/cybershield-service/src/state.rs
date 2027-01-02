@@ -4,10 +4,12 @@ use cybershield_common::config::AppConfig;
 use cybershield_common::dpapi::{self, DpapiScope};
 use cybershield_common::ipc::{IpcPayload, IpcRequest, IpcResponse};
 use cybershield_common::models::{
-    PauseDuration, ProtectionModule, ScanProgress, ScanStatus, ScanType, ServiceStatus, Severity,
+    AppUpdateInfo, PauseDuration, ProtectionModule, ScanProgress, ScanStatus, ScanType,
+    ServiceStatus, Severity,
 };
 use cybershield_common::{APP_VERSION, HONEST_LIMITATIONS_FR};
 use cybershield_engine::ai_advisor;
+use cybershield_engine::app_updater;
 use cybershield_engine::behavior::BehaviorMonitor;
 use cybershield_engine::clamav::ClamAvAdapter;
 use cybershield_engine::quarantine::QuarantineVault;
@@ -47,6 +49,7 @@ pub struct ServiceState {
     pub history: Arc<HistoryLog>,
     pub scan_progress: Arc<Mutex<ScanProgress>>,
     pub scan_control: Mutex<Option<Arc<ScanControl>>>,
+    pub app_update: RwLock<Option<AppUpdateInfo>>,
     sys_metrics: Mutex<sysinfo::System>,
 }
 
@@ -122,6 +125,7 @@ impl ServiceState {
             history,
             scan_progress: Arc::new(Mutex::new(ScanProgress::default())),
             scan_control: Mutex::new(None),
+            app_update: RwLock::new(None),
             sys_metrics: Mutex::new(sysinfo::System::new()),
         });
 
@@ -271,7 +275,25 @@ impl ServiceState {
             watched_paths: self.realtime.watched_paths(),
             clamav_available: ClamAvAdapter::is_available(&cfg.clamav),
             limitations_notice: HONEST_LIMITATIONS_FR.to_string(),
+            app_update: self.app_update.read().ok().and_then(|g| g.clone()),
         }
+    }
+
+    pub fn check_app_update_now(&self) -> Result<AppUpdateInfo> {
+        let mut info = app_updater::check_for_app_update(APP_VERSION)?;
+        if let Ok(mut guard) = self.app_update.write() {
+            if let Some(prev) = guard.as_ref() {
+                if prev.latest_version == info.latest_version {
+                    if let Some(path) = prev.downloaded_installer_path.as_ref() {
+                        if Path::new(path).is_file() {
+                            info.downloaded_installer_path = Some(path.clone());
+                        }
+                    }
+                }
+            }
+            *guard = Some(info.clone());
+        }
+        Ok(info)
     }
 
     pub fn start_scan_job(&self, scan_type: ScanType, targets: Vec<String>) -> ScanProgress {
@@ -579,6 +601,15 @@ impl ServiceState {
                     }
                 }
             }
+            IpcRequest::CheckAppUpdate => match self.check_app_update_now() {
+                Ok(info) => IpcResponse::Ok {
+                    data: IpcPayload::AppUpdate(info),
+                },
+                Err(e) => IpcResponse::Error {
+                    code: "APP_UPDATE_CHECK_FAILED".to_string(),
+                    message: e.to_string(),
+                },
+            },
 
             // ---- Privileged commands ----
             IpcRequest::SetModuleEnabled { module, enabled } => {
@@ -737,6 +768,7 @@ impl ServiceState {
                         config.ai.encrypted_api_key_b64 = matching_ai_key(current, &config.ai.endpoint_url);
                     }
                     config.ai.has_api_key = config.ai.encrypted_api_key_b64.as_deref().is_some_and(|s| !s.is_empty());
+                    config.auto_update_interval_hours = config.effective_auto_update_interval_hours();
                     *current = config;
                 }) {
                     return err;
@@ -856,6 +888,55 @@ impl ServiceState {
                     }
                     Err(e) => IpcResponse::Error {
                         code: "ROLLBACK_FAILED".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::DownloadAppUpdate => {
+                let mut info = match self.app_update.read().ok().and_then(|g| g.clone()) {
+                    Some(cached) => cached,
+                    None => match self.check_app_update_now() {
+                        Ok(fresh) => fresh,
+                        Err(e) => {
+                            return IpcResponse::Error {
+                                code: "APP_UPDATE_CHECK_FAILED".to_string(),
+                                message: e.to_string(),
+                            };
+                        }
+                    },
+                };
+
+                if !info.update_available || info.download_url.is_empty() {
+                    return IpcResponse::Error {
+                        code: "NO_UPDATE_AVAILABLE".to_string(),
+                        message: "Aucune mise à jour disponible à télécharger.".to_string(),
+                    };
+                }
+
+                let dest_dir = std::env::temp_dir().join("tanox-cybershield-updates");
+                match app_updater::download_and_verify_update(&info, &dest_dir) {
+                    Ok(local_path) => {
+                        let path_str = local_path.to_string_lossy().to_string();
+                        info.downloaded_installer_path = Some(path_str.clone());
+                        info.last_error = None;
+                        if let Ok(mut guard) = self.app_update.write() {
+                            *guard = Some(info.clone());
+                        }
+                        self.history.append(
+                            "mise_a_jour",
+                            Severity::Low,
+                            &format!(
+                                "Mise à jour Tanox CyberShield v{} téléchargée et vérifiée (SHA-256).",
+                                info.latest_version
+                            ),
+                            Some(path_str),
+                        );
+                        IpcResponse::Ok {
+                            data: IpcPayload::AppUpdate(info),
+                        }
+                    }
+                    Err(e) => IpcResponse::Error {
+                        code: "APP_UPDATE_DOWNLOAD_FAILED".to_string(),
                         message: e.to_string(),
                     },
                 }

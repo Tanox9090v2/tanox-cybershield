@@ -1,8 +1,9 @@
 use crate::config::{AppConfig, ExclusionRule, ScanSchedule};
 use crate::models::{
-    AiExplanation, AiPayloadPreview, AiProvider, AiTestResult, BehaviorAlert, DetectedAiServer,
-    HistoryEvent, PauseDuration, ProtectionModule, QuarantineEntry, ReportFormat, ScanProgress,
-    ScanType, ServiceStatus, Severity, SignatureDbStatus, ThreatDetection,
+    AiExplanation, AiPayloadPreview, AiProvider, AiTestResult, AppUpdateInfo, BehaviorAlert,
+    DetectedAiServer, HistoryEvent, PauseDuration, ProtectionModule, QuarantineEntry,
+    ReportFormat, ScanProgress, ScanType, ServiceStatus, Severity, SignatureDbStatus,
+    ThreatDetection,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -62,6 +63,7 @@ pub enum IpcRequest {
         threat: ThreatDetection,
         user_confirmed_remote: bool,
     },
+    CheckAppUpdate,
 
     // Privileged commands (require Elevated Administrator token on Windows Service)
     SetModuleEnabled {
@@ -99,6 +101,7 @@ pub enum IpcRequest {
     },
     UpdateSignaturesNow,
     RollbackSignatures,
+    DownloadAppUpdate,
 }
 
 impl IpcRequest {
@@ -129,7 +132,8 @@ impl IpcRequest {
             | IpcRequest::SetGameMode { .. }
             | IpcRequest::UpdateSchedules { .. }
             | IpcRequest::UpdateSignaturesNow
-            | IpcRequest::RollbackSignatures => true,
+            | IpcRequest::RollbackSignatures
+            | IpcRequest::DownloadAppUpdate => true,
             _ => false,
         }
     }
@@ -162,6 +166,7 @@ pub enum IpcPayload {
     AiTest(AiTestResult),
     AiPreview(AiPayloadPreview),
     AiExplanation(AiExplanation),
+    AppUpdate(AppUpdateInfo),
 }
 
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> std::io::Result<()> {
@@ -193,4 +198,53 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> std:
     reader.read_exact(&mut buf)?;
     serde_json::from_slice(&buf)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn app_update_ipc_admin_policy_and_roundtrip() {
+        assert!(!IpcRequest::CheckAppUpdate.requires_admin());
+        assert!(IpcRequest::DownloadAppUpdate.requires_admin());
+
+        let info = AppUpdateInfo {
+            current_version: "3.0.2".into(),
+            latest_version: "3.0.3".into(),
+            update_available: true,
+            release_url: "https://github.com/Tanox9090v2/tanox-cybershield/releases/tag/v3.0.3"
+                .into(),
+            download_url: "https://github.com/Tanox9090v2/tanox-cybershield/releases/download/v3.0.3/TanoxCyberShield-Setup-Windows-x64.exe"
+                .into(),
+            asset_name: "TanoxCyberShield-Setup-Windows-x64.exe".into(),
+            expected_sha256: Some(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ),
+            published_at: Some("2026-06-01T12:00:00Z".into()),
+            checked_at: Utc::now(),
+            last_error: None,
+            downloaded_installer_path: Some(
+                r"C:\Temp\TanoxCyberShield-Setup-Windows-x64.exe".into(),
+            ),
+        };
+
+        let resp = IpcResponse::Ok {
+            data: IpcPayload::AppUpdate(info.clone()),
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &resp).unwrap();
+        let decoded: IpcResponse = read_frame(&mut buf.as_slice()).unwrap();
+        match decoded {
+            IpcResponse::Ok {
+                data: IpcPayload::AppUpdate(out),
+            } => {
+                assert_eq!(out.latest_version, "3.0.3");
+                assert!(out.update_available);
+                assert_eq!(out.downloaded_installer_path, info.downloaded_installer_path);
+            }
+            other => panic!("unexpected response: {:?}", other),
+        }
+    }
 }

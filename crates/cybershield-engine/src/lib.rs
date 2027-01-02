@@ -1,4 +1,5 @@
 pub mod ai_advisor;
+pub mod app_updater;
 pub mod archive_guard;
 pub mod behavior;
 pub mod clamav;

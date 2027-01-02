@@ -69,6 +69,8 @@ pub enum RequestTag {
     ExplainWithAi,
     UpdateSignatures,
     RollbackSignatures,
+    CheckAppUpdate,
+    DownloadAppUpdate,
     ExportReport { output_path: String },
 }
 

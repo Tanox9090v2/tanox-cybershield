@@ -1,17 +1,17 @@
 use crate::state::{AppState, Tab, UiAction};
 use crate::theme::{
-    self, ACCENT_CYAN, BG_CARD_ALT, BORDER_SUBTLE, DANGER_RED, SUCCESS_GREEN, TEXT_PRIMARY,
-    TEXT_SECONDARY, WARNING_AMBER,
+    self, BG_CARD, BG_ELEVATED, BORDER_SUBTLE, DANGER_RED, PRIMARY_SKY, SUCCESS_GREEN, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, WARNING_AMBER,
 };
-use cybershield_common::config::{ScanSchedule, ScheduleFrequency};
+use cybershield_common::config::{ExclusionRule, ScanSchedule, ScheduleFrequency};
 use cybershield_common::models::{ScanStatus, ScanType};
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
     theme::section_header(
         ui,
-        "Analyses & Planification",
-        "Lancez une analyse à la demande, contrôlez la progression en direct et programmez vos vérifications périodiques",
+        "Analyses",
+        "Lancez une analyse à la demande, suivez la progression et gérez vos tâches planifiées",
     );
 
     let online = state.service_online;
@@ -19,118 +19,141 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     let is_running = progress.status == ScanStatus::Running;
     let is_paused = progress.status == ScanStatus::Paused;
     let is_active = is_running || is_paused;
+    let can_start = online && !is_active;
 
-    // 1. Scan launch actions card
-    theme::card_frame().show(ui, |ui| {
-        ui.label(
-            RichText::new("Lancer une analyse")
-                .size(15.5)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.label(
-            RichText::new("Les fichiers suspects détectés ne sont jamais supprimés automatiquement : vous choisissez de les isoler en quarantaine chiffrée.")
-                .size(12.5)
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(8.0);
-
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(online && !is_active, theme::primary_button("Analyse rapide"))
-                .on_hover_text("Analyse les zones critiques (Téléchargements, Bureau, Temp, Démarrage)")
-                .clicked()
-            {
+    // 1. 4-Column Scan Type Cards (Rapide, Complète, Personnalisée, Clé USB)
+    ui.columns(4, |cols| {
+        scan_type_card(
+            &mut cols[0],
+            "Analyse rapide",
+            "Téléchargements, Bureau, Temp & démarrage.",
+            "Lancer",
+            true,
+            can_start,
+            || {
                 state.push_action(UiAction::StartScan {
                     scan_type: ScanType::Quick,
                     targets: Vec::new(),
                 });
-            }
+            },
+        );
 
-            if ui
-                .add_enabled(online && !is_active, theme::secondary_button("Analyse complète"))
-                .on_hover_text("Analyse approfondie des disques locaux")
-                .clicked()
-            {
+        scan_type_card(
+            &mut cols[1],
+            "Analyse complète",
+            "Inspection approfondie des disques locaux.",
+            "Lancer",
+            false,
+            can_start,
+            || {
                 state.push_action(UiAction::StartScan {
                     scan_type: ScanType::Full,
                     targets: Vec::new(),
                 });
-            }
+            },
+        );
 
-            if ui
-                .add_enabled(
-                    online && !is_active,
-                    theme::secondary_button("Analyse personnalisée (dossier)..."),
-                )
-                .clicked()
-            {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Choisir un dossier à analyser — Tanox CyberShield")
-                    .pick_folder()
-                {
-                    state.push_action(UiAction::StartScan {
-                        scan_type: ScanType::Custom,
-                        targets: vec![folder.to_string_lossy().to_string()],
+        // Custom scan card with Dossier / Fichier actions
+        Frame::new()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(14))
+            .show(&mut cols[2], |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(104.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.label(
+                        RichText::new("Personnalisée")
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Choisissez un dossier ou un fichier précis.")
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add_enabled(can_start, theme::secondary_button("Dossier"))
+                            .clicked()
+                        {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Choisir un dossier à analyser — Tanox CyberShield")
+                                .pick_folder()
+                            {
+                                state.push_action(UiAction::StartScan {
+                                    scan_type: ScanType::Custom,
+                                    targets: vec![folder.to_string_lossy().to_string()],
+                                });
+                            }
+                        }
+                        if ui
+                            .add_enabled(can_start, theme::secondary_button("Fichier"))
+                            .clicked()
+                        {
+                            if let Some(file) = rfd::FileDialog::new()
+                                .set_title("Choisir un fichier à analyser — Tanox CyberShield")
+                                .pick_file()
+                            {
+                                state.push_action(UiAction::StartScan {
+                                    scan_type: ScanType::SingleFile,
+                                    targets: vec![file.to_string_lossy().to_string()],
+                                });
+                            }
+                        }
                     });
-                }
-            }
+                });
+            });
 
-            if ui
-                .add_enabled(
-                    online && !is_active,
-                    theme::secondary_button("Analyser un fichier..."),
-                )
-                .clicked()
-            {
-                if let Some(file) = rfd::FileDialog::new()
-                    .set_title("Choisir un fichier à analyser — Tanox CyberShield")
-                    .pick_file()
-                {
-                    state.push_action(UiAction::StartScan {
-                        scan_type: ScanType::SingleFile,
-                        targets: vec![file.to_string_lossy().to_string()],
-                    });
-                }
-            }
-
-            if ui
-                .add_enabled(online && !is_active, theme::secondary_button("Analyse clé USB"))
-                .on_hover_text("Analyse les supports amovibles connectés")
-                .clicked()
-            {
+        scan_type_card(
+            &mut cols[3],
+            "Clé USB",
+            "Analyse les supports amovibles connectés.",
+            "Analyser",
+            false,
+            can_start,
+            || {
                 state.push_action(UiAction::StartScan {
                     scan_type: ScanType::Usb,
                     targets: Vec::new(),
                 });
-            }
-        });
+            },
+        );
     });
 
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 
-    // 2. Live scan status & controls card
-    theme::card_frame().show(ui, |ui| {
+    // 2. Live scan status & progress card
+    theme::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let scan_label = progress
                 .scan_type
                 .map(|t| t.label_fr())
                 .unwrap_or("Aucune analyse en cours");
-            ui.label(RichText::new(scan_label).size(15.5).strong().color(TEXT_PRIMARY));
-            ui.add_space(6.0);
+            ui.label(
+                RichText::new(scan_label)
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
             let (st_text, st_col) = match progress.status {
-                ScanStatus::Idle => ("En attente", TEXT_SECONDARY),
-                ScanStatus::Running => ("En cours", ACCENT_CYAN),
+                ScanStatus::Idle => ("Prêt", TEXT_SECONDARY),
+                ScanStatus::Running => ("En cours", PRIMARY_SKY),
                 ScanStatus::Paused => ("En pause", WARNING_AMBER),
                 ScanStatus::Completed => ("Terminée", SUCCESS_GREEN),
-                ScanStatus::Cancelled => ("Arrêtée", WARNING_AMBER),
+                ScanStatus::Cancelled => ("Annulée", WARNING_AMBER),
                 ScanStatus::Error => ("Erreur", DANGER_RED),
             };
-            theme::status_badge(ui, st_text, st_col);
+            theme::status_pill(ui, st_text, st_col);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(online && is_active, theme::danger_button("Arrêter"))
+                    .add_enabled(online && is_active, theme::danger_button("Annuler"))
                     .clicked()
                 {
                     state.push_action(UiAction::StopScan);
@@ -142,20 +165,17 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     {
                         state.push_action(UiAction::ResumeScan);
                     }
-                } else {
-                    if ui
-                        .add_enabled(online && is_running, theme::warning_button("Pause"))
-                        .clicked()
-                    {
-                        state.push_action(UiAction::PauseScan);
-                    }
+                } else if ui
+                    .add_enabled(online && is_running, theme::warning_button("Pause"))
+                    .clicked()
+                {
+                    state.push_action(UiAction::PauseScan);
                 }
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
-        // Progress bar
         let fraction = match progress.status {
             ScanStatus::Running => {
                 if progress.total_estimated > 0 {
@@ -178,24 +198,34 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             ScanStatus::Paused => WARNING_AMBER,
             ScanStatus::Error => DANGER_RED,
             ScanStatus::Completed => SUCCESS_GREEN,
-            _ => ACCENT_CYAN,
+            _ => PRIMARY_SKY,
         };
         theme::progress_bar_rect(ui, fraction, bar_color);
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
-        ui.horizontal_wrapped(|ui| {
-            metric_pill(ui, "Fichiers analysés", &progress.files_scanned.to_string(), ACCENT_CYAN);
-            metric_pill(ui, "Ignorés", &progress.files_skipped.to_string(), TEXT_SECONDARY);
-            metric_pill(
-                ui,
-                "Volume analysé",
+        ui.columns(4, |cols| {
+            compact_metric(
+                &mut cols[0],
+                "Fichiers analysés",
+                &progress.files_scanned.to_string(),
+                PRIMARY_SKY,
+            );
+            compact_metric(
+                &mut cols[1],
+                "Ignorés",
+                &progress.files_skipped.to_string(),
+                TEXT_SECONDARY,
+            );
+            compact_metric(
+                &mut cols[2],
+                "Volume",
                 &theme::format_bytes(progress.bytes_scanned),
                 TEXT_PRIMARY,
             );
-            metric_pill(
-                ui,
-                "Menaces détectées",
+            compact_metric(
+                &mut cols[3],
+                "Menaces",
                 &progress.threats.len().to_string(),
                 if progress.threats.is_empty() {
                     SUCCESS_GREEN
@@ -206,131 +236,131 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         });
 
         if !progress.current_file.is_empty() {
-            ui.add_space(6.0);
-            let shown = theme::truncate_middle(&progress.current_file, 100);
+            ui.add_space(8.0);
+            let shown = theme::truncate_middle(&progress.current_file, 78);
             ui.label(
-                RichText::new(format!("Fichier en cours : {}", shown))
-                    .size(12.0)
+                RichText::new(format!("En cours : {}", shown))
+                    .size(11.5)
                     .monospace()
-                    .color(TEXT_SECONDARY),
+                    .color(TEXT_MUTED),
             )
             .on_hover_text(&progress.current_file);
         }
 
         if let Some(err) = &progress.error_message {
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("Erreur d'analyse : {}", err)).color(DANGER_RED));
+            ui.label(RichText::new(format!("Erreur : {}", err)).color(DANGER_RED));
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(12.0);
 
-    // 3. Detected threats table
+    // 3. Threat result rows (Quarantaine / Exclure / Expliquer (IA))
     let ai_enabled = state.is_ai_enabled();
-    theme::card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
+    theme::section_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(format!(
-                    "Menaces détectées ({})",
-                    progress.threats.len()
-                ))
-                .size(15.5)
-                .strong()
-                .color(TEXT_PRIMARY),
+                RichText::new(format!("Menaces détectées ({})", progress.threats.len()))
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
             );
-            if !ai_enabled {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Astuce : activez l'Assistant IA (facultatif) pour obtenir une explication simplifiée.")
-                        .size(11.5)
-                        .color(TEXT_SECONDARY),
-                );
+            if progress.threats.is_empty() {
+                theme::status_pill(ui, "Aucune menace", SUCCESS_GREEN);
+            } else {
+                theme::status_pill(ui, "Action requise", DANGER_RED);
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         if progress.threats.is_empty() {
             ui.label(
-                RichText::new("Aucune menace détectée lors de cette analyse.")
-                    .size(13.0)
-                    .color(TEXT_SECONDARY),
+                RichText::new(
+                    "Aucune menace détectée lors de cette analyse. Les fichiers suspects ne sont jamais supprimés sans votre confirmation.",
+                )
+                .size(12.5)
+                .color(TEXT_SECONDARY),
             );
         } else {
             for threat in &progress.threats {
-                Frame::new()
-                    .fill(BG_CARD_ALT)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            theme::severity_badge(ui, threat.severity);
-                            ui.label(
-                                RichText::new(&threat.threat_name)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            theme::status_badge(ui, &threat.engine, ACCENT_CYAN);
-                            if threat.quarantined {
-                                theme::status_badge(ui, "Isolé en quarantaine", SUCCESS_GREEN);
-                            }
-                        });
-                        ui.add_space(3.0);
+                theme::elevated_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        theme::severity_badge(ui, threat.severity);
                         ui.label(
-                            RichText::new(&threat.file_path)
-                                .size(12.0)
-                                .monospace()
-                                .color(TEXT_SECONDARY),
+                            RichText::new(&threat.threat_name)
+                                .size(13.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "Raison : {} • Taille : {} • SHA-256 : {}...",
-                                threat.reason,
-                                theme::format_bytes(threat.file_size),
-                                &threat.sha256.chars().take(16).collect::<String>()
-                            ))
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
-                        );
-                        if !threat.matched_rules.is_empty() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Règles : {}",
-                                    threat.matched_rules.join(", ")
-                                ))
-                                .size(11.5)
-                                .color(TEXT_SECONDARY),
-                            );
+                        theme::status_pill(ui, &threat.engine, PRIMARY_SKY);
+                        if threat.quarantined {
+                            theme::status_pill(ui, "En quarantaine", SUCCESS_GREEN);
                         }
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if threat.quarantined {
-                                ui.add_enabled(false, theme::secondary_button("Déjà en quarantaine"));
-                            } else if ui
-                                .add_enabled(online, theme::warning_button("Mettre en quarantaine"))
-                                .clicked()
-                            {
-                                state.push_action(UiAction::QuarantineThreat(threat.clone()));
-                            }
-
-                            let ai_btn = ui.add_enabled(
-                                online && ai_enabled,
-                                theme::secondary_button("Expliquer avec l'IA"),
-                            );
-                            if ai_btn
-                                .on_disabled_hover_text(
-                                    "Activez d'abord l'Assistant IA dans l'onglet Assistant IA ou le Tableau de bord.",
-                                )
-                                .clicked()
-                            {
-                                state.ai_selected_threat = Some(threat.clone());
-                                state.active_tab = Tab::AiPanel;
-                                state.push_action(UiAction::RequestAiExplanation(threat.clone()));
-                            }
-                        });
                     });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(theme::truncate_middle(&threat.file_path, 76))
+                            .size(11.5)
+                            .monospace()
+                            .color(TEXT_SECONDARY),
+                    )
+                    .on_hover_text(&threat.file_path);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} • {} • SHA-256 : {}...",
+                            threat.reason,
+                            theme::format_bytes(threat.file_size),
+                            threat.sha256.chars().take(16).collect::<String>()
+                        ))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+                    if !threat.matched_rules.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Règles : {}", threat.matched_rules.join(", ")))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if threat.quarantined {
+                            ui.add_enabled(false, theme::secondary_button("En quarantaine"));
+                        } else if ui
+                            .add_enabled(online, theme::warning_button("Quarantaine"))
+                            .clicked()
+                        {
+                            state.push_action(UiAction::QuarantineThreat(threat.clone()));
+                        }
+
+                        if ui
+                            .add_enabled(online, theme::secondary_button("Exclure"))
+                            .on_hover_text("Ajouter ce chemin aux exclusions locales (confirmation UAC)")
+                            .clicked()
+                        {
+                            state.push_action(UiAction::AddExclusion(ExclusionRule::Path(
+                                threat.file_path.clone(),
+                            )));
+                        }
+
+                        let ai_btn = ui.add_enabled(
+                            online && ai_enabled,
+                            theme::secondary_button("Expliquer (IA)"),
+                        );
+                        if ai_btn
+                            .on_disabled_hover_text(
+                                "Activez l'Assistant IA dans le Tableau de bord ou l'onglet Assistant IA.",
+                            )
+                            .clicked()
+                        {
+                            state.ai_selected_threat = Some(threat.clone());
+                            state.active_tab = Tab::AiPanel;
+                            state.push_action(UiAction::RequestAiExplanation(threat.clone()));
+                        }
+                    });
+                });
                 ui.add_space(6.0);
             }
         }
@@ -338,23 +368,23 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
 
     ui.add_space(12.0);
 
-    // 4. Scheduled scans section
-    theme::card_frame().show(ui, |ui| {
+    // 4. Scheduled scans card
+    theme::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Planification des analyses automatiques")
-                    .size(15.5)
+                RichText::new("Analyses planifiées")
+                    .size(15.0)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
             if state.schedules_dirty {
-                theme::status_badge(ui, "Modifications non enregistrées", WARNING_AMBER);
+                theme::status_pill(ui, "Non enregistré", WARNING_AMBER);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
                         online && state.schedules_dirty,
-                        theme::primary_button("Enregistrer la planification (Admin)"),
+                        theme::primary_button("Enregistrer (Admin)"),
                     )
                     .clicked()
                 {
@@ -364,121 +394,106 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             });
         });
 
-        ui.label(
-            RichText::new("Configurez des analyses régulières (quotidienne, hebdomadaire ou toutes les X heures).")
-                .size(12.5)
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         let mut remove_idx: Option<usize> = None;
 
         for (idx, sched) in state.schedules_draft.iter_mut().enumerate() {
-            Frame::new()
-                .fill(BG_CARD_ALT)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let toggle = theme::toggle_switch(ui, sched.enabled, SUCCESS_GREEN, true);
-                        if toggle.clicked() {
-                            sched.enabled = !sched.enabled;
+            theme::elevated_card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if theme::modern_toggle(ui, &mut sched.enabled).clicked() {
+                        state.schedules_dirty = true;
+                    }
+
+                    ui.label(RichText::new(&sched.name).strong().color(TEXT_PRIMARY));
+
+                    egui::ComboBox::from_id_salt(format!("sched_type_{}", idx))
+                        .selected_text(sched.scan_type.label_fr())
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for st in [ScanType::Quick, ScanType::Full, ScanType::Usb] {
+                                if ui
+                                    .selectable_value(&mut sched.scan_type, st, st.label_fr())
+                                    .changed()
+                                {
+                                    state.schedules_dirty = true;
+                                }
+                            }
+                        });
+
+                    let freq_label = match sched.frequency {
+                        ScheduleFrequency::Daily => "Quotidienne".to_string(),
+                        ScheduleFrequency::Weekly => "Hebdomadaire".to_string(),
+                        ScheduleFrequency::IntervalHours(h) => format!("Toutes les {} h", h),
+                    };
+                    egui::ComboBox::from_id_salt(format!("sched_freq_{}", idx))
+                        .selected_text(freq_label)
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    matches!(sched.frequency, ScheduleFrequency::Daily),
+                                    "Quotidienne",
+                                )
+                                .clicked()
+                            {
+                                sched.frequency = ScheduleFrequency::Daily;
+                                state.schedules_dirty = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(sched.frequency, ScheduleFrequency::Weekly),
+                                    "Hebdomadaire",
+                                )
+                                .clicked()
+                            {
+                                sched.frequency = ScheduleFrequency::Weekly;
+                                state.schedules_dirty = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(sched.frequency, ScheduleFrequency::IntervalHours(_)),
+                                    "Toutes les X h",
+                                )
+                                .clicked()
+                            {
+                                sched.frequency = ScheduleFrequency::IntervalHours(12);
+                                state.schedules_dirty = true;
+                            }
+                        });
+
+                    if let ScheduleFrequency::IntervalHours(ref mut hours) = sched.frequency {
+                        if ui
+                            .add(egui::DragValue::new(hours).range(1..=168).suffix(" h"))
+                            .changed()
+                        {
                             state.schedules_dirty = true;
                         }
-
-                        ui.label(RichText::new(&sched.name).strong().color(TEXT_PRIMARY));
-
-                        // Scan type combo
-                        egui::ComboBox::from_id_salt(format!("sched_type_{}", idx))
-                            .selected_text(sched.scan_type.label_fr())
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for st in [ScanType::Quick, ScanType::Full, ScanType::Usb] {
-                                    if ui
-                                        .selectable_value(&mut sched.scan_type, st, st.label_fr())
-                                        .changed()
-                                    {
-                                        state.schedules_dirty = true;
-                                    }
-                                }
-                            });
-
-                        // Frequency selector
-                        let freq_label = match sched.frequency {
-                            ScheduleFrequency::Daily => "Quotidienne".to_string(),
-                            ScheduleFrequency::Weekly => "Hebdomadaire".to_string(),
-                            ScheduleFrequency::IntervalHours(h) => format!("Toutes les {} h", h),
-                        };
-                        egui::ComboBox::from_id_salt(format!("sched_freq_{}", idx))
-                            .selected_text(freq_label)
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        matches!(sched.frequency, ScheduleFrequency::Daily),
-                                        "Quotidienne",
-                                    )
-                                    .clicked()
-                                {
-                                    sched.frequency = ScheduleFrequency::Daily;
-                                    state.schedules_dirty = true;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        matches!(sched.frequency, ScheduleFrequency::Weekly),
-                                        "Hebdomadaire",
-                                    )
-                                    .clicked()
-                                {
-                                    sched.frequency = ScheduleFrequency::Weekly;
-                                    state.schedules_dirty = true;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        matches!(sched.frequency, ScheduleFrequency::IntervalHours(_)),
-                                        "Toutes les X heures",
-                                    )
-                                    .clicked()
-                                {
-                                    sched.frequency = ScheduleFrequency::IntervalHours(12);
-                                    state.schedules_dirty = true;
-                                }
-                            });
-
-                        if let ScheduleFrequency::IntervalHours(ref mut hours) = sched.frequency {
-                            ui.label(RichText::new("Intervalle (h) :").color(TEXT_SECONDARY));
-                            if ui
-                                .add(egui::DragValue::new(hours).range(1..=168))
-                                .changed()
-                            {
-                                state.schedules_dirty = true;
-                            }
-                        } else {
-                            ui.label(RichText::new("Heure :").color(TEXT_SECONDARY));
-                            if ui
-                                .add(egui::DragValue::new(&mut sched.hour).range(0..=23).suffix("h"))
-                                .changed()
-                            {
-                                state.schedules_dirty = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut sched.minute)
-                                        .range(0..=59)
-                                        .suffix("min"),
-                                )
-                                .changed()
-                            {
-                                state.schedules_dirty = true;
-                            }
+                    } else {
+                        if ui
+                            .add(egui::DragValue::new(&mut sched.hour).range(0..=23).suffix("h"))
+                            .changed()
+                        {
+                            state.schedules_dirty = true;
                         }
-
-                        if ui.add(theme::secondary_button("Retirer")).clicked() {
-                            remove_idx = Some(idx);
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut sched.minute)
+                                    .range(0..=59)
+                                    .suffix("m"),
+                            )
+                            .changed()
+                        {
+                            state.schedules_dirty = true;
                         }
-                    });
+                    }
+
+                    if ui.add(theme::secondary_button("Retirer")).clicked() {
+                        remove_idx = Some(idx);
+                    }
                 });
+            });
             ui.add_space(6.0);
         }
 
@@ -488,22 +503,16 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         }
 
         ui.separator();
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Ajouter une planification")
-                .size(13.5)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut state.new_schedule_name)
-                    .desired_width(180.0)
+                    .desired_width(150.0)
                     .hint_text("Nom de la tâche"),
             );
             egui::ComboBox::from_id_salt("new_sched_type")
                 .selected_text(state.new_schedule_scan_type.label_fr())
-                .width(145.0)
+                .width(125.0)
                 .show_ui(ui, |ui| {
                     for st in [ScanType::Quick, ScanType::Full, ScanType::Usb] {
                         ui.selectable_value(&mut state.new_schedule_scan_type, st, st.label_fr());
@@ -513,19 +522,15 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             let freq_txt = match state.new_schedule_freq_kind {
                 0 => "Quotidienne",
                 1 => "Hebdomadaire",
-                _ => "Toutes les X heures",
+                _ => "Toutes les X h",
             };
             egui::ComboBox::from_id_salt("new_sched_freq")
                 .selected_text(freq_txt)
-                .width(150.0)
+                .width(125.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut state.new_schedule_freq_kind, 0, "Quotidienne");
                     ui.selectable_value(&mut state.new_schedule_freq_kind, 1, "Hebdomadaire");
-                    ui.selectable_value(
-                        &mut state.new_schedule_freq_kind,
-                        2,
-                        "Toutes les X heures",
-                    );
+                    ui.selectable_value(&mut state.new_schedule_freq_kind, 2, "Toutes les X h");
                 });
 
             if state.new_schedule_freq_kind == 2 {
@@ -543,7 +548,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                 ui.add(
                     egui::DragValue::new(&mut state.new_schedule_minute)
                         .range(0..=59)
-                        .suffix("min"),
+                        .suffix("m"),
                 );
             }
 
@@ -553,10 +558,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     1 => ScheduleFrequency::Weekly,
                     _ => ScheduleFrequency::IntervalHours(state.new_schedule_interval_hours.max(1)),
                 };
-                let id = format!(
-                    "sched-{}",
-                    chrono::Utc::now().timestamp_millis()
-                );
+                let id = format!("sched-{}", chrono::Utc::now().timestamp_millis());
                 let name = if state.new_schedule_name.trim().is_empty() {
                     "Analyse planifiée".to_string()
                 } else {
@@ -579,16 +581,52 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     });
 }
 
-fn metric_pill(ui: &mut Ui, label: &str, value: &str, color: egui::Color32) {
+fn scan_type_card(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    btn_label: &str,
+    primary: bool,
+    enabled: bool,
+    mut on_click: impl FnMut(),
+) {
     Frame::new()
-        .fill(BG_CARD_ALT)
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(104.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.label(RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
+                ui.label(RichText::new(description).size(11.5).color(TEXT_SECONDARY));
+                ui.add_space(4.0);
+                let btn = if primary {
+                    theme::primary_button(btn_label)
+                } else {
+                    theme::secondary_button(btn_label)
+                };
+                if ui.add_enabled(enabled, btn).clicked() {
+                    on_click();
+                }
+            });
+        });
+}
+
+fn compact_metric(ui: &mut Ui, label: &str, value: &str, color: egui::Color32) {
+    Frame::new()
+        .fill(BG_ELEVATED)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} :", label)).size(12.0).color(TEXT_SECONDARY));
-                ui.label(RichText::new(value).size(13.0).strong().color(color));
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(label).size(11.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new(value).size(15.0).strong().color(color));
             });
         });
 }

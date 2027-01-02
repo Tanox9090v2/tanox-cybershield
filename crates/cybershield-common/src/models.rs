@@ -230,6 +230,21 @@ impl Default for SignatureDbStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub download_url: String,
+    pub asset_name: String,
+    pub expected_sha256: Option<String>,
+    pub published_at: Option<String>,
+    pub checked_at: DateTime<Utc>,
+    pub last_error: Option<String>,
+    pub downloaded_installer_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub app_version: String,
     pub running_as_service: bool,
@@ -251,6 +266,8 @@ pub struct ServiceStatus {
     pub watched_paths: Vec<String>,
     pub clamav_available: bool,
     pub limitations_notice: String,
+    #[serde(default)]
+    pub app_update: Option<AppUpdateInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

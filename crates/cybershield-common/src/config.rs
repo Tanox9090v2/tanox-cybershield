@@ -129,6 +129,22 @@ pub struct ClamAvConfig {
     pub binary_path: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_auto_update_interval_hours() -> u32 {
+    6
+}
+
+fn deserialize_clamped_update_interval<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = u32::deserialize(deserializer)?;
+    Ok(val.clamp(1, 168))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub protection: ProtectionConfig,
@@ -138,6 +154,15 @@ pub struct AppConfig {
     pub ai: AiConfig,
     pub updates: UpdateConfig,
     pub clamav: ClamAvConfig,
+    #[serde(default = "default_true")]
+    pub auto_update_signatures: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_app_updates: bool,
+    #[serde(
+        default = "default_auto_update_interval_hours",
+        deserialize_with = "deserialize_clamped_update_interval"
+    )]
+    pub auto_update_interval_hours: u32,
 }
 
 impl Default for AppConfig {
@@ -160,11 +185,19 @@ impl Default for AppConfig {
             ai: AiConfig::default(),
             updates: UpdateConfig::default(),
             clamav: ClamAvConfig::default(),
+            auto_update_signatures: true,
+            auto_check_app_updates: true,
+            auto_update_interval_hours: 6,
         }
     }
 }
 
 impl AppConfig {
+    /// Returns `auto_update_interval_hours` guaranteed to be within 1..=168 hours.
+    pub fn effective_auto_update_interval_hours(&self) -> u32 {
+        self.auto_update_interval_hours.clamp(1, 168)
+    }
+
     /// Returns a copy safe to send over IPC to the UI (strips encrypted key blob, sets has_api_key).
     pub fn sanitized_for_ui(&self) -> Self {
         let mut copy = self.clone();
@@ -238,5 +271,36 @@ pub fn default_data_dir() -> PathBuf {
                 .join("tanox-cybershield");
         }
         PathBuf::from("/var/lib/tanox-cybershield")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_without_auto_update_fields_deserializes_with_defaults() {
+        let mut val = serde_json::to_value(AppConfig::default()).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("auto_update_signatures");
+        obj.remove("auto_check_app_updates");
+        obj.remove("auto_update_interval_hours");
+
+        let parsed: AppConfig = serde_json::from_value(val).unwrap();
+        assert!(parsed.auto_update_signatures);
+        assert!(parsed.auto_check_app_updates);
+        assert_eq!(parsed.auto_update_interval_hours, 6);
+    }
+
+    #[test]
+    fn auto_update_interval_hours_clamps_to_valid_range() {
+        let mut val = serde_json::to_value(AppConfig::default()).unwrap();
+        val["auto_update_interval_hours"] = serde_json::json!(0);
+        let low: AppConfig = serde_json::from_value(val.clone()).unwrap();
+        assert_eq!(low.auto_update_interval_hours, 1);
+
+        val["auto_update_interval_hours"] = serde_json::json!(999);
+        let high: AppConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(high.auto_update_interval_hours, 168);
     }
 }

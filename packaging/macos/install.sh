@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Tanox CyberShield v3.0.2 — macOS Installer (.app + LaunchAgent, 100% offline)
+# Tanox CyberShield v3.1.0 — macOS Installer (.app + LaunchAgent, 100% offline)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DEST="/Applications/Tanox CyberShield.app"
 SUPPORT_DIR="${HOME}/Library/Application Support/TanoxCyberShield"
 LAUNCH_AGENTS="${HOME}/Library/LaunchAgents"
 PLIST_PATH="${LAUNCH_AGENTS}/fr.tanox.cybershield.plist"
 
-echo "=== Tanox CyberShield v3.0.2 — Installation macOS ==="
+echo "=== Tanox CyberShield v3.1.0 — Installation macOS ==="
 mkdir -p "${SUPPORT_DIR}" "${LAUNCH_AGENTS}"
 
 rm -rf "${APP_DEST}"

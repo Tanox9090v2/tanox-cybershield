@@ -7,15 +7,14 @@ use crate::state::{
 };
 use crate::theme::{
     self, ACCENT_CYAN, BG_CARD, BG_CARD_ALT, BG_DARK, BG_INPUT, BG_SIDEBAR, BORDER_SUBTLE,
-    DANGER_RED, DANGER_SOFT, SUCCESS_GREEN, TEXT_PRIMARY, TEXT_SECONDARY, WARNING_AMBER,
-    WARNING_SOFT,
+    DANGER_RED, DANGER_SOFT, NavIcon, PRIMARY_SKY, ShieldState, SUCCESS_GREEN, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, WARNING_AMBER, WARNING_SOFT,
 };
 use crate::tray::{self, SystemTray, TrayAction};
 use crate::views;
 use cybershield_common::ipc::{IpcPayload, IpcRequest, IpcResponse};
 use cybershield_common::models::{ScanStatus, ScanType};
 use cybershield_common::sanitize::is_loopback_endpoint;
-use cybershield_common::{APP_NAME, APP_VERSION};
 use egui::{
     Align2, Color32, CornerRadius, Frame, Key, Margin, RichText, ScrollArea, Stroke, TextureHandle,
     Vec2, ViewportCommand,
@@ -33,6 +32,7 @@ pub struct CyberShieldApp {
     state: AppState,
     ipc: IpcWorker,
     tray: Option<SystemTray>,
+    #[allow(dead_code)]
     logo_texture: Option<TextureHandle>,
     last_status_poll: Instant,
     last_scan_poll: Instant,
@@ -224,6 +224,7 @@ impl CyberShieldApp {
             };
             self.state.signature_busy = false;
             self.state.ai_busy = false;
+            self.state.app_update_busy = false;
             self.state.add_toast("Action administrateur", result, ToastLevel::Error, true);
         }
     }
@@ -368,6 +369,9 @@ impl CyberShieldApp {
                             RequestTag::SaveAi => "Enregistrer les réglages IA".into(),
                             RequestTag::TestAiConnection => "Tester la connexion IA".into(),
                             RequestTag::ListAiModels => "Charger la liste des modèles IA".into(),
+                            RequestTag::DownloadAppUpdate => {
+                                "Télécharger et vérifier la mise à jour (SHA-256)".into()
+                            }
                             _ => "Confirmation administrateur requise (UAC)".to_string(),
                         };
                         self.state.active_modal = Some(ActiveModal::UacConfirm(UacConfirmModal {
@@ -383,6 +387,7 @@ impl CyberShieldApp {
                         IpcResponse::Error { code, message } => {
                             self.state.ai_busy = false;
                             self.state.signature_busy = false;
+                            self.state.app_update_busy = false;
                             if !matches!(
                                 ev.tag,
                                 RequestTag::PollStatus | RequestTag::PollScanProgress
@@ -428,6 +433,9 @@ impl CyberShieldApp {
             }
             (_, IpcPayload::ReportContent { .. }) => {}
             (tag, IpcPayload::Status(s)) => {
+                if let Some(upd) = s.app_update.clone() {
+                    self.state.app_update_info = Some(upd);
+                }
                 self.state.status = Some(s);
                 if !matches!(tag, RequestTag::PollStatus) {
                     self.ipc.send(RequestTag::LoadConfig, IpcRequest::GetConfig);
@@ -603,6 +611,37 @@ impl CyberShieldApp {
                     .send(RequestTag::PollScanProgress, IpcRequest::GetScanProgress);
             }
             (_, IpcPayload::Pong { .. }) => {}
+            (tag, IpcPayload::AppUpdate(info)) => {
+                self.state.app_update_busy = false;
+                let has_update = info.update_available;
+                let latest = info.latest_version.clone();
+                let downloaded = info.downloaded_installer_path.clone();
+                self.state.app_update_info = Some(info);
+                if let Some(path) = downloaded {
+                    self.state.add_toast(
+                        "Mise à jour vérifiée (SHA-256)",
+                        format!("Installeur v{} prêt : {}", latest, path),
+                        ToastLevel::Success,
+                        false,
+                    );
+                } else if matches!(tag, RequestTag::CheckAppUpdate) {
+                    if has_update {
+                        self.state.add_toast(
+                            "Nouvelle version disponible",
+                            format!("Tanox CyberShield v{} est disponible sur GitHub Releases.", latest),
+                            ToastLevel::Info,
+                            false,
+                        );
+                    } else {
+                        self.state.add_toast(
+                            "Logiciel à jour",
+                            format!("Vous utilisez déjà la dernière version (v{}).", latest),
+                            ToastLevel::Success,
+                            false,
+                        );
+                    }
+                }
+            }
             (_, IpcPayload::AiPreview(_)) => {
                 self.state.ai_busy = false;
             }
@@ -858,6 +897,64 @@ impl CyberShieldApp {
                     self.ipc
                         .send(RequestTag::RollbackSignatures, IpcRequest::RollbackSignatures);
                 }
+                UiAction::CheckAppUpdate => {
+                    self.state.app_update_busy = true;
+                    self.ipc
+                        .send(RequestTag::CheckAppUpdate, IpcRequest::CheckAppUpdate);
+                }
+                UiAction::DownloadAppUpdate => {
+                    self.state.app_update_busy = true;
+                    self.ipc
+                        .send(RequestTag::DownloadAppUpdate, IpcRequest::DownloadAppUpdate);
+                }
+                UiAction::LaunchDownloadedInstaller(path) => {
+                    #[cfg(windows)]
+                    {
+                        match std::process::Command::new(&path).spawn() {
+                            Ok(_) => self.state.add_toast(
+                                "Installation lancée",
+                                "L'installeur vérifié a été lancé.",
+                                ToastLevel::Info,
+                                false,
+                            ),
+                            Err(e) => self.state.add_toast(
+                                "Erreur lancement installeur",
+                                format!("Impossible de lancer {} : {}", path, e),
+                                ToastLevel::Error,
+                                true,
+                            ),
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.state.add_toast(
+                            "Archive vérifiée prête",
+                            format!("Archive téléchargée et vérifiée (SHA-256) : {}", path),
+                            ToastLevel::Info,
+                            false,
+                        );
+                    }
+                }
+                UiAction::SaveAutoUpdateConfig {
+                    auto_signatures,
+                    auto_app,
+                    interval_hours,
+                } => {
+                    let mut cfg = self.state.config.clone();
+                    cfg.auto_update_signatures = auto_signatures;
+                    cfg.auto_check_app_updates = auto_app;
+                    cfg.auto_update_interval_hours = interval_hours.clamp(1, 168);
+                    self.ipc.send(
+                        RequestTag::UserAction {
+                            label: "Mises à jour automatiques".to_string(),
+                        },
+                        IpcRequest::UpdateConfig {
+                            config: cfg,
+                            new_api_key_plain: None,
+                            clear_api_key: false,
+                        },
+                    );
+                }
                 UiAction::SaveClamAvConfig => {
                     let mut cfg = self.state.config.clone();
                     cfg.clamav.enabled = self.state.clamav_enabled_draft;
@@ -1004,30 +1101,41 @@ impl CyberShieldApp {
     fn show_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("sidebar_nav")
             .resizable(false)
-            .exact_width(235.0)
+            .exact_width(210.0)
             .frame(
                 Frame::new()
                     .fill(BG_SIDEBAR)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Margin::same(14)),
+                    .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
-                // Brand header with embedded logo
+                // Compact brand header with crisp vector shield logo
+                let brand_shield_color = if !self.state.service_online {
+                    DANGER_RED
+                } else {
+                    PRIMARY_SKY
+                };
+                let brand_shield_state = if !self.state.service_online {
+                    ShieldState::Alert
+                } else {
+                    ShieldState::Protected
+                };
+
                 ui.horizontal(|ui| {
-                    if let Some(tex) = &self.logo_texture {
-                        ui.add(
-                            egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(36.0))
-                                .corner_radius(CornerRadius::same(8)),
-                        );
-                    }
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    theme::draw_shield_icon(ui, 30.0, brand_shield_color, brand_shield_state);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new(APP_NAME).size(15.5).strong().color(TEXT_PRIMARY));
                         ui.label(
-                            RichText::new(format!("v{} • Hors ligne", APP_VERSION))
-                                .size(11.0)
-                                .color(ACCENT_CYAN),
+                            RichText::new("Tanox")
+                                .size(14.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new("CyberShield")
+                                .size(11.5)
+                                .color(PRIMARY_SKY),
                         );
                     });
                 });
@@ -1036,79 +1144,39 @@ impl CyberShieldApp {
                 ui.separator();
                 ui.add_space(10.0);
 
-                // Navigation buttons
+                // 7 crisp navigation buttons
                 let quarantine_count = self.state.quarantine.len();
                 let alerts_count = self.state.behavior_alerts.len();
 
                 for tab in Tab::ALL {
+                    let (label, icon) = match tab {
+                        Tab::Dashboard => ("Tableau de bord", NavIcon::Shield),
+                        Tab::Scanner => ("Analyses", NavIcon::Scan),
+                        Tab::Quarantine => ("Quarantaine", NavIcon::Lock),
+                        Tab::Behavior => ("Comportement", NavIcon::Activity),
+                        Tab::AiPanel => ("Assistant IA", NavIcon::Sparkle),
+                        Tab::History => ("Historique", NavIcon::Clock),
+                        Tab::Settings => ("Paramètres", NavIcon::Sliders),
+                    };
                     let selected = self.state.active_tab == tab;
-                    let fill = if selected {
-                        Color32::from_rgb(0x16, 0x2A, 0x45)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let stroke = if selected {
-                        Stroke::new(1.2_f32, ACCENT_CYAN)
-                    } else {
-                        Stroke::NONE
-                    };
-
-                    let badge_num = match tab {
-                        Tab::Quarantine if quarantine_count > 0 => Some((quarantine_count, WARNING_AMBER)),
-                        Tab::Behavior if alerts_count > 0 => Some((alerts_count, ACCENT_CYAN)),
+                    let badge = match tab {
+                        Tab::Quarantine if quarantine_count > 0 => {
+                            Some((quarantine_count, WARNING_AMBER))
+                        }
+                        Tab::Behavior if alerts_count > 0 => Some((alerts_count, PRIMARY_SKY)),
                         _ => None,
                     };
 
-                    let frame_resp = Frame::new()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::symmetric(10, 9))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(tab.label_fr())
-                                        .size(13.5)
-                                        .strong()
-                                        .color(if selected { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if let Some((n, col)) = badge_num {
-                                            theme::status_badge(ui, &n.to_string(), col);
-                                        } else {
-                                            ui.label(
-                                                RichText::new(tab.shortcut_hint())
-                                                    .size(10.0)
-                                                    .color(Color32::from_rgb(0x64, 0x74, 0x8B)),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-
-                    if frame_resp.clicked() {
+                    let resp = theme::sidebar_nav_button(ui, label, icon, selected, badge)
+                        .on_hover_text(format!("{} ({})", tab.label_fr(), tab.shortcut_hint()));
+                    if resp.clicked() {
                         self.state.active_tab = tab;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                 }
 
-                // Bottom footer status
+                // Bottom compact status footer
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new("Navigation : Ctrl+1 à Ctrl+7 • Échap : fermer")
-                            .size(10.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    if self.state.is_game_mode() {
-                        theme::status_badge(ui, "Mode Jeu actif", ACCENT_CYAN);
-                    }
                     ui.horizontal(|ui| {
                         let dot_col = if self.state.service_online {
                             SUCCESS_GREEN
@@ -1116,27 +1184,47 @@ impl CyberShieldApp {
                             DANGER_RED
                         };
                         let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 4.5, dot_col);
+                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 4.0, dot_col);
                         ui.label(
                             RichText::new(if self.state.service_online {
-                                "Service connecté"
+                                "Moteur actif"
                             } else {
-                                "Service déconnecté"
+                                "Hors ligne"
                             })
-                            .size(12.0)
+                            .size(11.5)
+                            .strong()
                             .color(if self.state.service_online {
                                 SUCCESS_GREEN
                             } else {
                                 DANGER_RED
                             }),
                         );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            },
+                        );
                     });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+
+                    if self.state.is_game_mode() {
+                        ui.add_space(4.0);
+                        theme::status_pill(ui, "Mode Jeu actif", PRIMARY_SKY);
+                    }
                     if self.pending_elevated_result.is_some() {
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
-                                RichText::new("Validation UAC en cours...")
+                                RichText::new("Validation UAC...")
                                     .size(11.5)
                                     .color(WARNING_AMBER),
                             );
@@ -1319,10 +1407,16 @@ impl CyberShieldApp {
                             .color(TEXT_SECONDARY),
                         );
                         ui.add_space(8.0);
-                        ui.checkbox(
-                            &mut del.confirmed_checkbox,
-                            "Je confirme vouloir détruire définitivement ce fichier isolé (impossible à récupérer ensuite).",
-                        );
+                        ui.horizontal(|ui| {
+                            theme::modern_toggle(ui, &mut del.confirmed_checkbox);
+                            ui.label(
+                                RichText::new(
+                                    "Je confirme vouloir détruire définitivement ce fichier isolé (irréversible).",
+                                )
+                                .size(12.5)
+                                .color(TEXT_PRIMARY),
+                            );
+                        });
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -1413,10 +1507,16 @@ impl CyberShieldApp {
                             });
 
                         ui.add_space(8.0);
-                        ui.checkbox(
-                            &mut consent.accepted_checkbox,
-                            "J'ai vérifié cet aperçu JSON (aucun fichier entier, nom d'utilisateur <USER> masqué) et j'autorise cet envoi.",
-                        );
+                        ui.horizontal(|ui| {
+                            theme::modern_toggle(ui, &mut consent.accepted_checkbox);
+                            ui.label(
+                                RichText::new(
+                                    "J'ai vérifié cet aperçu JSON (aucun fichier entier, utilisateur <USER> masqué) et j'autorise cet envoi.",
+                                )
+                                .size(12.5)
+                                .color(TEXT_PRIMARY),
+                            );
+                        });
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Tanox CyberShield v3.0.2 — Linux Installer (offline, zero telemetry)
+# Tanox CyberShield v3.1.0 — Linux Installer (offline, zero telemetry)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -18,7 +18,7 @@ else
   MODE="user"
 fi
 
-echo "=== Tanox CyberShield v3.0.2 — Installation Linux (${MODE}) ==="
+echo "=== Tanox CyberShield v3.1.0 — Installation Linux (${MODE}) ==="
 mkdir -p "${INSTALL_DIR}" "${BIN_DIR}" "${DESKTOP_DIR}"
 
 cp -f "${SCRIPT_DIR}/tanox-cybershield-svc" "${INSTALL_DIR}/"
